@@ -278,6 +278,8 @@ Requests are extra Python requests beyond the shared page store.
 ### TLSGoblin `--tls`
 
 - `testssl --jsonfile <tmp> <url>` with testssl's default checks (plus `--ip` when pinned). Protocols, ciphers, forward secrecy, certificate, renegotiation, TLS compression and vulnerability checks, grouped, with testssl's own ratings.
+- The TLS table shows each group once, in testssl's order, with plain check names. Ratings and results use testssl's own terminal colours: CRITICAL bold red, HIGH red, MEDIUM yellow, LOW bold yellow, WARN magenta, OK green, INFO plain. Each group name takes the colour of its worst rating.
+- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use`, with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl does not rate these.
 - Requests: none from ProbeGoblin (testssl makes its own connections).
 - Limits:
     - testssl tests every IP the hostname resolves to, which can take a long time behind a CDN.

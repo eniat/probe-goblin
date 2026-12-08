@@ -342,3 +342,26 @@ def test_banner_on_a_tiny_terminal_is_just_the_tagline():
     buffer = io.StringIO()
     Renderer(Console(width=30, file=buffer)).banner()
     assert "⣿" not in buffer.getvalue() and "ProbeGoblin" in buffer.getvalue()
+
+
+def test_grouped_table_shows_group_once_with_styles_and_masking():
+    from rich.console import Console
+
+    from probegoblin.core.models import Table
+
+    console = Console(record=True, width=100, force_terminal=True, color_system="truecolor")
+    table = Table(
+        title="T",
+        columns=["Group", "Check", "Result"],
+        rows=[["Alpha", "one", "token-123"], ["Alpha", "two", "b"], ["Beta", "three", "c"]],
+        styles=[["", "", "red1"], [], ["", "", ""]],
+        caption="caption here",
+        grouped=True,
+    )
+    Renderer(console, secrets=["token-123"])._table(table)
+    text = console.export_text(clear=False)
+    assert text.count("Alpha") == 1 and "Beta" in text
+    assert "token-123" not in text and "<masked>" in text
+    assert "caption here" in text
+    assert text.count("├") == 1  # one line between the two groups
+    assert "38;5;196m<masked>" in console.export_text(styles=True)  # red1

@@ -70,6 +70,65 @@ def test_tls_module_with_real_output(tmp_path, monkeypatch):
     assert result.tables[0].rows
 
 
+def test_tls_table_is_coloured_and_grouped(tmp_path, monkeypatch):
+    fixture = FIXTURES / "testssl" / "selfsigned.json"
+    fake_tool(tmp_path, monkeypatch, tls_module, "testssl", f'cp "{fixture}" "$2"\n')
+    table = run(TLSGoblin().run(landing_ctx())).tables[0]
+    assert table.grouped and table.caption
+    assert table.columns == ["Group", "Check", "Rating", "Result"]
+    assert len(table.styles) == len(table.rows)
+    rows = {row[1]: (row, style) for row, style in zip(table.rows, table.styles, strict=True)}
+    row, style = rows["Chain of trust"]
+    assert row[2] == "CRITICAL" and style[2] == style[3] == "bold red"
+    assert style[0] == "bold red"  # Certificate group: worst rating CRITICAL
+    row, style = rows["TLS 1.2"]
+    assert row[2] == "OK" and style[2] == "green" and style[1] == ""
+    assert rows["TLS 1.0"][1][3] == ""  # INFO results stay plain
+    # testssl's natural order, not sorted by rating
+    protocols = [r[1] for r in table.rows if r[0] == "Protocols"]
+    assert protocols[:6] == ["SSLv2", "SSLv3", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"]
+    row, style = rows["ECDHE-RSA-AES256-SHA384"]
+    assert row[3] == ("TLSv1.2, ECDH 253, AES 256 bit (TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384)")
+    assert style[2] == "bold yellow"  # testssl prints LOW in bold yellow
+    assert style[0] == "bold yellow"  # Ciphers group: worst rating LOW
+    assert "Wildcard certificate" not in rows
+
+
+def test_tls_wildcard_certificate_flagged(tmp_path, monkeypatch):
+    fixture = FIXTURES / "testssl" / "wildcard.json"
+    fake_tool(tmp_path, monkeypatch, tls_module, "testssl", f'cp "{fixture}" "$2"\n')
+    ctx = landing_ctx(fast_settings(pinned_ip="192.0.2.5"))
+    result = run(TLSGoblin().run(ctx))
+    wildcard = [f for f in result.findings if f.title == "Wildcard certificate in use"]
+    assert len(wildcard) == 1
+    assert wildcard[0].status == Status.OBSERVATION
+    assert wildcard[0].observed == "Certificate names *.example.com"
+    assert (
+        wildcard[0]
+        .reproduce[1]
+        .startswith("openssl s_client -connect 192.0.2.5:443 -servername app.example.com")
+    )
+    rows = [r for r in result.tables[0].rows if r[1] == "Wildcard certificate"]
+    assert rows == [
+        ["Certificate", "Wildcard certificate", "FLAG", "Wildcard names: *.example.com"]
+    ]
+    assert "(wildcard)" in ctx.summary["tls"]
+
+
+def test_wildcard_items_per_ip():
+    items = [
+        tls_module.Item("cert_commonName", "a/192.0.2.1", "OK", "*.example.com"),
+        tls_module.Item("cert_subjectAltName", "a/192.0.2.1", "INFO", "*.example.com x.example"),
+        tls_module.Item("cert_commonName <hostCert#2>", "a/192.0.2.2", "OK", "*.other.example"),
+        tls_module.Item("cert_commonName", "a/192.0.2.3", "OK", "www.example.com"),
+    ]
+    found = tls_module.wildcard_items(items)
+    assert [(i.ip, i.finding) for i in found] == [
+        ("a/192.0.2.1", "*.example.com"),
+        ("a/192.0.2.2", "*.other.example"),
+    ]
+
+
 def test_tls_command_is_defaults_plus_jsonfile(tmp_path):
     ctx = landing_ctx()
     argv = TLSGoblin().command(ctx, tmp_path / "x.json")

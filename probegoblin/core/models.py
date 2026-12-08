@@ -37,6 +37,11 @@ class Table(BaseModel):
     title: str
     columns: list[str]
     rows: list[list[str]]
+    # Optional rich style per cell, same shape as rows; "" leaves a cell unstyled.
+    styles: list[list[str]] = Field(default_factory=list)
+    caption: str | None = None
+    # First column names a group: shown once per group, with a line between groups.
+    grouped: bool = False
 
 
 class ModuleResult(BaseModel):

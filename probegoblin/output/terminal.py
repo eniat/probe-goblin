@@ -260,11 +260,24 @@ class Renderer:
             header_style="bold green3",
             border_style="grey42",
             show_lines=False,
+            caption=table.caption,
+            caption_style="grey50",
+            caption_justify="left",
         )
         for column in table.columns:
             rich_table.add_column(column, overflow="fold")
-        for row in table.rows:
-            rich_table.add_row(*(self.mask(cell) for cell in row))
+        for index, row in enumerate(table.rows):
+            styles = table.styles[index] if index < len(table.styles) else []
+            cells = [
+                Text(self.mask(cell), style=styles[col] if col < len(styles) else "")
+                for col, cell in enumerate(row)
+            ]
+            last = index + 1 == len(table.rows)
+            if table.grouped and row:
+                if index and table.rows[index - 1][0] == row[0]:
+                    cells[0] = Text("")
+                last = last or table.rows[index + 1][0] != row[0]
+            rich_table.add_row(*cells, end_section=table.grouped and last)
         self.console.print(Padding(rich_table, (1, 0, 0, 2)))
 
     def _finding(self, finding: Finding) -> None:

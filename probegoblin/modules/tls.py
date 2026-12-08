@@ -6,6 +6,7 @@ import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from probegoblin.core.context import TargetContext
 from probegoblin.core.external import INSTALL_HINTS, find_tool, run_tool
@@ -13,7 +14,6 @@ from probegoblin.core.models import Finding, ModuleResult, Status, Table
 from probegoblin.core.registry import STAGE_EXTERNAL, Goblin
 
 PROBLEM = {"CRITICAL", "HIGH", "MEDIUM"}
-ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "WARN", "OK", "INFO"]
 
 # Group name, testssl option that rechecks it, and ids (exact or prefix ending in *).
 GROUPS: list[tuple[str, str, list[str]]] = [
@@ -37,6 +37,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "cert_trust",
             "cert_commonName",
             "cert_subjectAltName",
+            "cert_wildcard",
             "cert_expirationStatus",
             "cert_notAfter",
             "cert_signatureAlgorithm",
@@ -112,6 +113,65 @@ TITLES = {
     "secure_renego": "Secure renegotiation",
     "CRIME_TLS": "TLS compression (CRIME)",
 }
+# Plain names for the TLS table. Unlisted ids are shown as testssl names them.
+LABELS = {
+    "TLS1": "TLS 1.0",
+    "TLS1_1": "TLS 1.1",
+    "TLS1_2": "TLS 1.2",
+    "TLS1_3": "TLS 1.3",
+    "cipherlist_NULL": "NULL ciphers (no encryption)",
+    "cipherlist_aNULL": "Anonymous ciphers (no authentication)",
+    "cipherlist_EXPORT": "Export ciphers",
+    "cipherlist_LOW": "Low strength ciphers (64 bit, DES)",
+    "cipherlist_3DES_IDEA": "Triple DES and IDEA ciphers",
+    "cipherlist_OBSOLETED": "Obsoleted ciphers (CBC, no AEAD)",
+    "cipherlist_AVERAGE": "Average strength ciphers",
+    "cipherlist_STRONG_NOFS": "Strong ciphers without forward secrecy",
+    "cipherlist_STRONG_FS": "Strong ciphers with forward secrecy",
+    "cipher_order": "Server picks the cipher",
+    "FS": "Forward secrecy",
+    "FS_ECDHE_curves": "ECDHE curves",
+    "DH_groups": "DH groups",
+    "cert_chain_of_trust": "Chain of trust",
+    "cert_trust": "Matches hostname",
+    "cert_commonName": "Common name",
+    "cert_subjectAltName": "Subject alternative names",
+    "cert_wildcard": "Wildcard certificate",
+    "cert_expirationStatus": "Expiry",
+    "cert_notAfter": "Valid until",
+    "cert_signatureAlgorithm": "Signature algorithm",
+    "cert_keySize": "Key size",
+    "cert_revocation": "Revocation (CRL or OCSP)",
+    "cert_extlifeSpan": "Lifetime",
+    "OCSP_stapling": "OCSP stapling",
+    "certificate_transparency": "Certificate transparency",
+    "certs_list_ordering_problem": "Chain order problem",
+    "intermediate_cert_badOCSP": "Intermediate OCSP",
+    "secure_renego": "Secure renegotiation",
+    "secure_client_renego": "Client-initiated renegotiation",
+    "CRIME_TLS": "CRIME (TLS compression)",
+    "heartbleed": "Heartbleed",
+    "CCS": "CCS injection",
+    "ticketbleed": "Ticketbleed",
+    "opossum": "Opossum",
+    "POODLE_SSL": "POODLE (SSLv3)",
+    "fallback_SCSV": "Downgrade protection (SCSV)",
+    "LOGJAM-common_primes": "LOGJAM common primes",
+    "winshock": "Winshock",
+}
+# The colours testssl.sh 3.2 prints each rating in, so the table reads like testssl's own output.
+# INFO is printed plain. FLAG marks ProbeGoblin's own rows, which testssl does not rate: it takes
+# testssl's colour for hints.
+TESTSSL_STYLE = {
+    "CRITICAL": "bold red",  # \033[1;31m
+    "HIGH": "red",  # \033[0;31m
+    "MEDIUM": "yellow",  # \033[0;33m
+    "LOW": "bold yellow",  # \033[1;33m
+    "WARN": "magenta",  # \033[0;35m
+    "OK": "green",  # \033[0;32m
+    "FLAG": "bold cyan",  # \033[1;36m
+}
+RANK = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "WARN", "FLAG", "OK", "INFO"]
 
 
 @dataclass
@@ -150,14 +210,40 @@ def parse_testssl(text: str) -> list[Item]:
 
 
 def group_of(item_id: str) -> tuple[str, str] | None:
-    for name, flag, ids in GROUPS:
-        for pattern in ids:
+    place = _place(item_id)
+    if place is None:
+        return None
+    name, flag, _ids = GROUPS[place[0]]
+    return name, flag
+
+
+def _place(item_id: str) -> tuple[int, int] | None:
+    """Group index and position in that group, so the table keeps testssl's natural order."""
+    for group, (_name, _flag, ids) in enumerate(GROUPS):
+        for position, pattern in enumerate(ids):
             if pattern.endswith("*"):
                 if item_id.startswith(pattern[:-1]):
-                    return name, flag
+                    return group, position
             elif item_id == pattern:
-                return name, flag
+                return group, position
     return None
+
+
+def wildcard_items(items: list[Item]) -> list[Item]:
+    """One cert_wildcard item per IP whose certificate names a *. host, in CN or SAN."""
+    names: dict[str, list[str]] = {}
+    for item in items:
+        if item.id.split()[0] not in ("cert_commonName", "cert_subjectAltName"):
+            continue
+        found = names.setdefault(item.ip, [])
+        for name in item.finding.split():
+            if name.startswith("*.") and name not in found:
+                found.append(name)
+    return [
+        Item(id="cert_wildcard", ip=ip, severity="FLAG", finding=", ".join(found))
+        for ip, found in names.items()
+        if found
+    ]
 
 
 def summary(items: list[Item]) -> str:
@@ -178,7 +264,10 @@ def summary(items: list[Item]) -> str:
     if offered:
         parts.append("TLS " + ", ".join(offered))
     if "cert_notAfter" in by_id:
-        parts.append(f"certificate valid until {by_id['cert_notAfter'].finding.split()[0]}")
+        cert = f"certificate valid until {by_id['cert_notAfter'].finding.split()[0]}"
+        if wildcard_items(items):
+            cert += " (wildcard)"
+        parts.append(cert)
     problems = sum(
         1 for i in items if i.severity in PROBLEM and i.id not in SKIP and group_of(i.id)
     )
@@ -245,27 +334,48 @@ class TLSGoblin(Goblin):
 
     def _table(self, items: list[Item]) -> Table:
         ips = {i.ip for i in items if i.ip}
+        shown = []
+        for item in [*items, *wildcard_items(items)]:
+            place = _place(item.id)
+            if place is None or item.id in SKIP:
+                continue
+            # One row per cipher category; individual ciphers only when rated LOW or worse.
+            if item.id.startswith("cipher-") and item.severity not in PROBLEM | {"LOW"}:
+                continue
+            shown.append((place, item))
+        shown.sort(key=lambda pair: pair[0])
+        worst: dict[str, str] = {}
+        for (group, _position), item in shown:
+            name = GROUPS[group][0]
+            if _rank(item.severity) < _rank(worst.get(name, "INFO")):
+                worst[name] = item.severity
         rows: list[list[str]] = []
-        for name, _flag, _ids in GROUPS:
-            group = [i for i in items if group_of(i.id) and group_of(i.id)[0] == name]
-            if name == "Ciphers":
-                # One row per cipher category; individual ciphers only when rated LOW or worse.
-                group = [
-                    i
-                    for i in group
-                    if not i.id.startswith("cipher-") or i.severity in PROBLEM | {"LOW"}
-                ]
-            for item in sorted(
-                group, key=lambda i: ORDER.index(i.severity) if i.severity in ORDER else 9
-            ):
-                row = [name, item.id, item.severity, item.finding[:90]]
-                if len(ips) > 1:
-                    row.insert(0, item.ip.split("/")[-1])
-                rows.append(row)
-        columns = ["Group", "Check", "testssl", "Result"]
+        styles: list[list[str]] = []
+        for (group, _position), item in shown:
+            name = GROUPS[group][0]
+            colour = TESTSSL_STYLE.get(item.severity, "")
+            group_colour = TESTSSL_STYLE.get(worst[name], "").removeprefix("bold ")
+            row = [name, _label(item), item.severity, _result(item)]
+            style = [f"bold {group_colour}".strip(), "", colour, colour]
+            if len(ips) > 1:
+                row.insert(1, item.ip.split("/")[-1])
+                style.insert(1, "")
+            rows.append(row)
+            styles.append(style)
+        columns = ["Group", "Check", "Rating", "Result"]
         if len(ips) > 1:
-            columns.insert(0, "IP")
-        return Table(title="TLS (testssl.sh)", columns=columns, rows=rows)
+            columns.insert(1, "IP")
+        return Table(
+            title="TLS (testssl.sh)",
+            columns=columns,
+            rows=rows,
+            styles=styles,
+            caption=(
+                "Rating and colour are testssl.sh's own, worst first: CRITICAL, HIGH, MEDIUM, "
+                "LOW, WARN, OK, INFO. FLAG is ProbeGoblin's own, testssl does not rate it."
+            ),
+            grouped=True,
+        )
 
     def _findings(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
         out: list[Finding] = []
@@ -324,7 +434,73 @@ class TLSGoblin(Goblin):
                     ),
                 )
             )
+        out.extend(self._wildcard(ctx, items))
         return out
+
+    def _wildcard(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
+        found = wildcard_items(items)
+        if not found:
+            return []
+        names: list[str] = []
+        for item in found:
+            names += [n for n in item.finding.split(", ") if n not in names]
+        observed = f"Certificate names {', '.join(names)}"
+        if len({i.ip for i in items}) > 1:
+            observed += f" (on {', '.join(i.ip.split('/')[-1] for i in found)})"
+        parts = urlsplit(ctx.target)
+        host = parts.hostname or ctx.host
+        connect = ctx.settings.pinned_ip or host
+        if ":" in connect:
+            connect = f"[{connect}]"
+        return [
+            self.finding(
+                title="Wildcard certificate in use",
+                status=Status.OBSERVATION,
+                affected_url=ctx.target,
+                observed=observed,
+                why_it_matters=(
+                    "A wildcard certificate is valid for every host one level under its domain, "
+                    "and its private key is usually copied to each server that uses it. A key "
+                    "stolen from any of those servers lets an attacker impersonate all of them."
+                ),
+                remediation=(
+                    "Use certificates that name specific hosts where practical. Where a wildcard "
+                    "is needed, keep its key off less trusted or internet-facing test systems."
+                ),
+                reproduce=[
+                    self.reproduce(ctx, "-S"),
+                    f"openssl s_client -connect {connect}:{parts.port or 443} -servername {host}"
+                    " </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName",
+                ],
+            )
+        ]
+
+
+def _rank(severity: str) -> int:
+    return RANK.index(severity) if severity in RANK else len(RANK)
+
+
+def _label(item: Item) -> str:
+    if item.id.startswith("cipher-"):
+        return _cipher_name(item.finding)
+    if item.id.startswith("cipher_order-"):
+        return f"Server picks the cipher ({item.id.split('-')[-1]})"
+    if item.id.startswith("BEAST_CBC_"):
+        return f"BEAST CBC ciphers ({item.id.removeprefix('BEAST_CBC_')})"
+    return LABELS.get(item.id, item.id)
+
+
+def _result(item: Item) -> str:
+    if item.id.startswith("cipher-"):
+        # TLSv1.2 xc028 ECDHE-RSA-AES256-SHA384 ECDH 253 AES 256 TLS_ECDHE_RSA_WITH_...
+        parts = item.finding.split()
+        if len(parts) >= 7 and parts[-2].isdigit():
+            kx = " ".join(parts[3:-3])
+            return f"{parts[0]}, {kx}, {parts[-3]} {parts[-2]} bit ({parts[-1]})"
+    if item.id == "cert_wildcard":
+        return f"Wildcard names: {item.finding}"
+    text = item.finding or "-"
+    return text if len(text) <= 100 else text[:97] + "..."
 
 
 def _cipher_name(finding: str) -> str:
