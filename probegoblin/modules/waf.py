@@ -123,7 +123,7 @@ class WAFGoblin(Goblin):
             result.findings.append(
                 self.finding(
                     title="No WAF identified by wafw00f",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed="wafw00f did not match a known WAF",
                     why_it_matters="This does not mean there is no WAF; many are not "

@@ -27,8 +27,8 @@ def load(name):
     return json.loads((INTEL / name).read_text())
 
 
-def titles(result, status):
-    return {f.title for f in result.findings if f.status == status}
+def titles(result, *statuses):
+    return {f.title for f in result.findings if f.status in statuses}
 
 
 # Runtime expressions
@@ -174,7 +174,7 @@ def test_filename_alone_never_gives_a_version():
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "jQuery"][0]
     assert row[1] == "Unknown" and "filename suggests 1.12.4" in row[2]
-    assert not titles(result, Status.ISSUE)
+    assert not titles(result, Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW)
 
 
 def test_jsgoblin_without_browser_reports_runtime_not_assessed():
@@ -215,7 +215,7 @@ def test_clickjack_uses_frame_results():
         frames=[FrameResult(TARGET, "framed", "page rendered inside the frame")]
     )
     result = run(ClickjackGoblin().run(ctx))
-    assert "Framing confirmed in Chromium" in titles(result, Status.ISSUE)
+    assert "Framing confirmed in Chromium" in titles(result, Status.LOW)
 
 
 # TechnologyGoblin and NVD

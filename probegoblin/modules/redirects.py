@@ -89,7 +89,7 @@ class RedirectGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Active mixed content seen by the browser",
-                    status=Status.ISSUE,
+                    status=Status.MEDIUM,
                     affected_url=page_url,
                     observed="\n".join(items[:10]),
                     why_it_matters="The browser requested scripts, styles or frames over HTTP; "
@@ -106,7 +106,7 @@ class RedirectGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Passive mixed content seen by the browser",
-                    status=Status.OBSERVATION,
+                    status=Status.LOW,
                     affected_url=page_url,
                     observed="\n".join(items[:10]),
                     why_it_matters="Images or media requested over HTTP; Chromium upgrades or "
@@ -167,7 +167,7 @@ class RedirectGoblin(Goblin):
                             if ends_https
                             else "HTTP does not redirect to HTTPS"
                         ),
-                        status=Status.OBSERVATION if ends_https else Status.ISSUE,
+                        status=Status.INFO if ends_https else Status.MEDIUM,
                         affected_url=url,
                         observed=hops
                         + (f" -> {page.offsite_redirect}" if page.offsite_redirect else ""),
@@ -182,7 +182,7 @@ class RedirectGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="HTTP redirects to HTTPS on another host",
-                        status=Status.OBSERVATION,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=f"{first.status} Location: {location}",
                         why_it_matters=(
@@ -197,7 +197,7 @@ class RedirectGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="HTTP to HTTPS redirect is not permanent",
-                        status=Status.OBSERVATION,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=f"{first.status} Location: {location}",
                         expected="301 or 308",
@@ -220,7 +220,7 @@ class RedirectGoblin(Goblin):
         return [
             self.finding(
                 title="Site served over plain HTTP without redirect",
-                status=Status.ISSUE,
+                status=Status.MEDIUM,
                 affected_url=url,
                 observed=f"{first.status} with content, no redirect to HTTPS",
                 expected=f"301 to https://{ctx.host}/",
@@ -247,7 +247,7 @@ class RedirectGoblin(Goblin):
                     out.append(
                         self.finding(
                             title="HTTPS redirects to plain HTTP",
-                            status=Status.ISSUE,
+                            status=Status.MEDIUM,
                             affected_url=hop.url,
                             observed=f"{hop.status} Location: {location}",
                             why_it_matters="The user is moved off HTTPS onto an unencrypted URL.",
@@ -340,7 +340,7 @@ class RedirectGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="Active mixed content",
-                        status=Status.ISSUE,
+                        status=Status.MEDIUM,
                         affected_url=final,
                         observed="\n".join(active[:10]),
                         why_it_matters=(
@@ -352,13 +352,18 @@ class RedirectGoblin(Goblin):
                     )
                 )
             if forms:
+                login = any(
+                    f.has_password and (f.action or "").strip().lower().startswith("http://")
+                    for f in info.forms
+                )
                 out.append(
                     self.finding(
                         title="Form submits over plain HTTP",
-                        status=Status.ISSUE,
+                        status=Status.HIGH if login else Status.MEDIUM,
                         affected_url=final,
                         observed="\n".join(forms[:5]),
-                        why_it_matters="Data entered on an HTTPS page is sent unencrypted.",
+                        why_it_matters="Data entered on an HTTPS page is sent unencrypted."
+                        + (" The form has a password field." if login else ""),
                         remediation="Use an https:// form action.",
                         reproduce=reproduce,
                     )
@@ -367,7 +372,7 @@ class RedirectGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="Passive mixed content",
-                        status=Status.OBSERVATION,
+                        status=Status.LOW,
                         affected_url=final,
                         observed="\n".join(passive[:10]),
                         why_it_matters=(

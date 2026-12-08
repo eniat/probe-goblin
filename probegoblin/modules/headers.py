@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from probegoblin.core import csp
 from probegoblin.core.context import TargetContext
-from probegoblin.core.findings import merge_across_pages
+from probegoblin.core.findings import combine, merge_across_pages
 from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
@@ -86,7 +86,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="Content-Security-Policy not enforced",
-                    status=Status.ISSUE,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=observed,
                     expected=(
@@ -146,7 +146,7 @@ class HeaderGoblin(Goblin):
         )
         if no_scripts:
             add(
-                Status.ISSUE,
+                Status.LOW,
                 "CSP does not restrict scripts",
                 no_scripts,
                 "Without script-src or default-src the policy places no limit on scripts.",
@@ -164,7 +164,7 @@ class HeaderGoblin(Goblin):
             )
             if inline:
                 add(
-                    Status.ISSUE,
+                    Status.LOW,
                     "CSP allows inline scripts",
                     inline,
                     "Injected inline script would run, so the policy does not stop most XSS.",
@@ -193,7 +193,7 @@ class HeaderGoblin(Goblin):
             )
             if wild:
                 add(
-                    Status.ISSUE,
+                    Status.LOW,
                     "CSP allows scripts from any host or scheme",
                     wild,
                     "Any site, or data: and blob: URLs, can supply script, so the allowlist "
@@ -215,7 +215,7 @@ class HeaderGoblin(Goblin):
             )
             if bypass:
                 add(
-                    Status.ISSUE,
+                    Status.LOW,
                     "CSP allowlists hosts with known bypasses",
                     f"Allowlisted: {bypass}",
                     "These hosts serve JSONP endpoints or script libraries that let an "
@@ -231,7 +231,7 @@ class HeaderGoblin(Goblin):
             )
             if broad:
                 add(
-                    Status.OBSERVATION,
+                    Status.INFO,
                     "CSP allows wildcard subdomains for scripts",
                     f"Wildcard sources: {broad}",
                     "Any subdomain of these hosts can supply script, including ones the "
@@ -247,7 +247,7 @@ class HeaderGoblin(Goblin):
             )
             if evals:
                 add(
-                    Status.OBSERVATION,
+                    Status.INFO,
                     "CSP allows eval",
                     evals,
                     "eval() and similar calls are allowed, which some injection techniques use.",
@@ -266,9 +266,8 @@ class HeaderGoblin(Goblin):
             )
         )
         if objects:
-            unrestricted = objects.startswith("No object-src") or "*" in objects.split()
             add(
-                Status.ISSUE if unrestricted else Status.OBSERVATION,
+                Status.INFO,
                 "CSP object-src is not 'none'",
                 objects,
                 "Plugin and object content is not blocked by the policy.",
@@ -281,7 +280,7 @@ class HeaderGoblin(Goblin):
         if base:
             uses_nonces = any(csp.has_nonce_or_hash(script_sources(p)) for p in enforced)
             add(
-                Status.ISSUE if uses_nonces else Status.OBSERVATION,
+                Status.INFO,
                 "CSP has no base-uri",
                 base,
                 "An injected <base> tag can change where relative script URLs load from"
@@ -294,7 +293,7 @@ class HeaderGoblin(Goblin):
                 ignored = [d for d in csp.META_IGNORED if d in policy.directives]
                 if ignored:
                     add(
-                        Status.OBSERVATION,
+                        Status.INFO,
                         "CSP directives ignored in meta policy",
                         f"{', '.join(ignored)} set in a <meta> policy",
                         "Browsers ignore these directives when the policy is set by <meta>.",
@@ -302,7 +301,7 @@ class HeaderGoblin(Goblin):
                     )
             if policy.duplicates:
                 add(
-                    Status.OBSERVATION,
+                    Status.INFO,
                     "CSP has duplicate directives",
                     f"Repeated: {', '.join(policy.duplicates)} (later copies are ignored)",
                     "Browsers use only the first copy of a repeated directive.",
@@ -310,13 +309,13 @@ class HeaderGoblin(Goblin):
                 )
         if len(enforced) > 1:
             add(
-                Status.OBSERVATION,
+                Status.INFO,
                 "Multiple enforced CSP policies",
                 f"{len(enforced)} enforced policies",
                 "Browsers enforce every policy, so a resource must pass all of them.",
                 None,
             )
-        return findings
+        return combine(findings, "Content-Security-Policy weaknesses", f"Policy: {shown}")
 
     # Strict-Transport-Security
 
@@ -331,7 +330,7 @@ class HeaderGoblin(Goblin):
                 return [
                     self.finding(
                         title="HSTS sent over plain HTTP",
-                        status=Status.OBSERVATION,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=f"Strict-Transport-Security: {values[0]}",
                         why_it_matters="Browsers ignore HSTS received over HTTP.",
@@ -345,7 +344,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="Strict-Transport-Security not set",
-                    status=Status.ISSUE,
+                    status=Status.LOW,
                     affected_url=url,
                     observed="Header absent",
                     expected="Strict-Transport-Security: max-age=31536000; includeSubDomains",
@@ -366,7 +365,7 @@ class HeaderGoblin(Goblin):
             findings.append(
                 self.finding(
                     title="Multiple HSTS headers",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=" | ".join(values),
                     why_it_matters="Browsers process only the first HSTS header.",
@@ -379,7 +378,7 @@ class HeaderGoblin(Goblin):
             findings.append(
                 self.finding(
                     title="HSTS header is invalid",
-                    status=Status.ISSUE,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=f"{observed} ({'; '.join(problems)})",
                     expected="max-age=<seconds>, each directive once",
@@ -389,13 +388,13 @@ class HeaderGoblin(Goblin):
                     references=ref,
                 )
             )
-            return findings
+            return combine(findings, "Strict-Transport-Security weaknesses", observed)
         max_age = int(directives["max-age"])
         if max_age == 0:
             findings.append(
                 self.finding(
                     title="HSTS max-age is 0",
-                    status=Status.ISSUE,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=observed,
                     expected="max-age=31536000 or more",
@@ -409,7 +408,7 @@ class HeaderGoblin(Goblin):
             findings.append(
                 self.finding(
                     title="HSTS max-age below one year",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=f"{observed} ({max_age} seconds, about {max_age // 86400} days)",
                     expected="max-age=31536000 or more",
@@ -433,7 +432,7 @@ class HeaderGoblin(Goblin):
             findings.append(
                 self.finding(
                     title="HSTS without includeSubDomains",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=observed,
                     why_it_matters="Subdomains are not covered by the policy.",
@@ -442,7 +441,7 @@ class HeaderGoblin(Goblin):
                     references=ref,
                 )
             )
-        return findings
+        return combine(findings, "Strict-Transport-Security weaknesses", observed)
 
     # X-Content-Type-Options
 
@@ -454,7 +453,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="X-Content-Type-Options not set",
-                    status=Status.ISSUE,
+                    status=Status.INFO,
                     affected_url=page.url,
                     observed="Header absent",
                     expected="X-Content-Type-Options: nosniff",
@@ -471,7 +470,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="X-Content-Type-Options has an unexpected value",
-                    status=Status.ISSUE,
+                    status=Status.INFO,
                     affected_url=page.url,
                     observed=f"X-Content-Type-Options: {value}",
                     expected="X-Content-Type-Options: nosniff",
@@ -508,7 +507,7 @@ class HeaderGoblin(Goblin):
         return [
             self.finding(
                 title="Deprecated X-XSS-Protection filter enabled",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=page.url,
                 observed=f"X-XSS-Protection: {value}",
                 expected="X-XSS-Protection: 0, or the header absent",
@@ -532,7 +531,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="Referrer-Policy not set",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=page.url,
                     observed="Header absent",
                     expected="Referrer-Policy: strict-origin-when-cross-origin or stricter",
@@ -551,7 +550,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title="Referrer-Policy value not recognised",
-                    status=Status.ISSUE,
+                    status=Status.INFO,
                     affected_url=page.url,
                     observed=f"Referrer-Policy: {value}",
                     expected="A valid policy such as strict-origin-when-cross-origin",
@@ -566,7 +565,7 @@ class HeaderGoblin(Goblin):
             return [
                 self.finding(
                     title=f"Referrer-Policy {effective}",
-                    status=Status.ISSUE,
+                    status=Status.INFO,
                     affected_url=page.url,
                     observed=f"Referrer-Policy: {value}",
                     expected="strict-origin-when-cross-origin or stricter",

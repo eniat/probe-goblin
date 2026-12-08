@@ -108,7 +108,7 @@ class ClickjackGoblin(Goblin):
                 findings.append(
                     self.finding(
                         title="Page can be framed (no clickjacking protection)",
-                        status=Status.ISSUE,
+                        status=Status.LOW,
                         affected_url=final,
                         observed=observed,
                         expected="CSP frame-ancestors 'none' or 'self', or X-Frame-Options: DENY",
@@ -144,7 +144,7 @@ class ClickjackGoblin(Goblin):
                     findings.append(
                         self.finding(
                             title="Framing headers conflict",
-                            status=Status.OBSERVATION,
+                            status=Status.INFO,
                             affected_url=final,
                             observed=observed,
                             why_it_matters=(
@@ -178,7 +178,7 @@ class ClickjackGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="Framing confirmed in Chromium",
-                        status=Status.ISSUE,
+                        status=Status.LOW,
                         affected_url=frame.url,
                         observed=f"Loaded in an iframe on a local page: {frame.detail}",
                         why_it_matters="The page rendered inside a frame controlled by another "

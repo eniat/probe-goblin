@@ -71,7 +71,7 @@ def test_any_frameable_page_is_an_issue_with_poc():
     landing = make_page(TARGET, headers=[("X-Frame-Options", "DENY")], body=HTML, source="landing")
     ctx = make_ctx([landing, login, about])
     result = run(ClickjackGoblin().run(ctx))
-    issues = [f for f in result.findings if f.status == Status.ISSUE]
+    issues = [f for f in result.findings if f.status == Status.LOW]
     assert len(issues) == 1 and issues[0].affected_url == f"{TARGET}about"
     assert any("<iframe src=" in step for step in issues[0].reproduce)
     na = [f for f in result.findings if f.status == Status.NOT_ASSESSED]
@@ -82,6 +82,6 @@ def test_samesite_context_in_why():
     ctx = make_ctx([make_page(TARGET, body=HTML, source="landing")])
     ctx.shared["session_cookies"] = [cookielib.parse_set_cookie("sid=a; SameSite=Lax")]
     result = run(ClickjackGoblin().run(ctx))
-    issue = [f for f in result.findings if f.status == Status.ISSUE][0]
+    issue = [f for f in result.findings if f.status == Status.LOW][0]
     assert "SameSite=Lax" in issue.why_it_matters
     assert "unlikely" in issue.why_it_matters

@@ -9,11 +9,25 @@ from pydantic import BaseModel, Field
 
 
 class Status(str, Enum):
-    ISSUE = "issue"
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
     OBSERVATION = "observation"
     MANUAL_CHECK = "manual_check"
     OK = "ok"
     NOT_ASSESSED = "not_assessed"
+
+
+# Reportable severities, worst first. OBSERVATION is context, not a finding to report.
+SEVERITIES = (Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.INFO)
+# Display and numbering order.
+ORDER = [*SEVERITIES, Status.MANUAL_CHECK, Status.OBSERVATION, Status.NOT_ASSESSED, Status.OK]
+
+
+def worst(statuses: list[Status]) -> Status:
+    return min(statuses, key=ORDER.index)
 
 
 class Finding(BaseModel):

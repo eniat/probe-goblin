@@ -186,6 +186,8 @@ class CookieGoblin(Goblin):
         name = cookie.name
         out: list[Finding] = []
         sensitive = purpose in SENSITIVE
+        # Attribute problems are LOW on the cookie that holds the session, INFO on any other.
+        level = Status.LOW if purpose == cookielib.SESSION else Status.INFO
         https = httpx.URL(cookie.source_url).scheme == "https"
         checks = 0
 
@@ -194,7 +196,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.ISSUE if sensitive else Status.OBSERVATION,
+                    level,
                     f"Cookie {name} without Secure",
                     "The browser will also send it over plain HTTP, where it can be read in "
                     "transit." + ("" if sensitive else " Low impact for this kind of cookie."),
@@ -211,7 +213,7 @@ class CookieGoblin(Goblin):
                     self._make(
                         ctx,
                         entry,
-                        Status.ISSUE,
+                        Status.LOW,
                         f"Session cookie {name} without HttpOnly",
                         "Script on the page, including injected script, can read the session "
                         "cookie.",
@@ -224,7 +226,7 @@ class CookieGoblin(Goblin):
                     self._make(
                         ctx,
                         entry,
-                        Status.OBSERVATION,
+                        Status.INFO,
                         f"Cookie {name} without HttpOnly",
                         "Readable by script. Matters only if the cookie holds something "
                         "sensitive; its purpose could not be determined.",
@@ -242,7 +244,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.ISSUE,
+                    level,
                     f"Cookie {name} has an invalid SameSite value",
                     "Browsers treat an unknown value as if SameSite were absent.",
                     "Use Strict, Lax or None.",
@@ -254,7 +256,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.ISSUE,
+                    level,
                     f"Cookie {name} has SameSite=None without Secure",
                     "Current browsers reject SameSite=None cookies that are not Secure.",
                     "Add Secure, or use SameSite=Lax.",
@@ -266,7 +268,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.OBSERVATION,
+                    Status.INFO,
                     f"Cookie {name} sent on cross-site requests (SameSite=None)",
                     "Sent with cross-site requests, so CSRF protection must not rely on "
                     "SameSite.",
@@ -278,7 +280,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.OBSERVATION,
+                    Status.INFO,
                     f"Cookie {name} without SameSite",
                     "Chrome treats it as Lax; Firefox and Safari do not apply Lax by "
                     "default, so cross-site requests may carry it.",
@@ -294,7 +296,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.OBSERVATION,
+                    Status.INFO,
                     f"Session cookie {name} is persistent",
                     f"It survives browser restarts ({lifetime(cookie)}).",
                     "Use a session cookie (no Expires or Max-Age) unless 'remember me' is wanted.",
@@ -308,7 +310,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.OBSERVATION,
+                    Status.INFO,
                     f"Cookie {name} scoped to the parent domain",
                     f"Domain={cookie.domain} sends it to every subdomain of {domain}, so any "
                     "of them can read it.",
@@ -332,7 +334,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.ISSUE,
+                    level,
                     f"Cookie {name} breaks its prefix rules",
                     f"Browsers reject this cookie ({', '.join(problems)}).",
                     "Set the attributes the prefix requires.",
@@ -345,7 +347,7 @@ class CookieGoblin(Goblin):
                 self._make(
                     ctx,
                     entry,
-                    Status.OBSERVATION,
+                    Status.INFO,
                     f"Cookie {name} set with different attributes",
                     "The same cookie is set differently on different responses: " + versions,
                     "Set the cookie with the same attributes everywhere.",

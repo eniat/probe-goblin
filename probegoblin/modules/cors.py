@@ -14,6 +14,11 @@ MANUAL = (
     "Repeat the reflected request with a valid session cookie against an authenticated API "
     "endpoint and confirm whether sensitive data is returned with the reflected origin."
 )
+# Credentialed CORS starts at MEDIUM because ProbeGoblin does not look at what the response holds.
+RAISE_TO_HIGH = (
+    "Raise to HIGH if the response carries personal, account or other sensitive data, or "
+    "returns tokens that act on the user's behalf."
+)
 
 
 @dataclass
@@ -137,13 +142,13 @@ class CORSGoblin(Goblin):
             if item is None or not item.reflected:
                 continue
             if item.credentials:
-                status = Status.ISSUE
+                status = Status.MEDIUM
                 why = (
                     "Any site can make credentialed requests and read the response, so data "
-                    "available to a logged-in user can be read cross-origin."
+                    "available to a logged-in user can be read cross-origin. " + RAISE_TO_HIGH
                 )
             else:
-                status = Status.MANUAL_CHECK if api else Status.OBSERVATION
+                status = Status.MANUAL_CHECK if api else Status.LOW
                 why = (
                     "Any site can read responses, but without credentials only data available "
                     "anonymously is exposed."
@@ -170,9 +175,7 @@ class CORSGoblin(Goblin):
                 self.finding(
                     title="CORS origin check can be bypassed with a crafted domain",
                     status=(
-                        Status.ISSUE
-                        if creds
-                        else (Status.MANUAL_CHECK if api else Status.OBSERVATION)
+                        Status.MEDIUM if creds else (Status.MANUAL_CHECK if api else Status.LOW)
                     ),
                     affected_url=url,
                     observed=observed_for(partial),
@@ -180,7 +183,7 @@ class CORSGoblin(Goblin):
                     why_it_matters=(
                         "The origin is matched with a starts-with, ends-with or contains check, "
                         "so an attacker-registered domain passes."
-                        + (" Credentials are allowed." if creds else "")
+                        + (f" Credentials are allowed. {RAISE_TO_HIGH}" if creds else "")
                     ),
                     remediation="Compare the full origin against an exact allowlist.",
                     reproduce=self._reproduce(ctx, url, partial[0].probe.origin),
@@ -194,7 +197,7 @@ class CORSGoblin(Goblin):
             out.append(
                 self.finding(
                     title="CORS allows any origin (wildcard)",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed="Access-Control-Allow-Origin: *"
                     + (" with Access-Control-Allow-Credentials: true" if creds else ""),
@@ -217,7 +220,7 @@ class CORSGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Reflected CORS response without Vary: Origin",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=observed_for(no_vary[:1]) + "\nNo Vary: Origin",
                     why_it_matters=(

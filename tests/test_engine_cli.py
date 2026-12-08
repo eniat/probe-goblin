@@ -262,7 +262,7 @@ def test_supplied_secrets_are_masked(tmp_path):
     result.findings.append(
         QuickGoblin().finding(
             title="t",
-            status=Status.ISSUE,
+            status=Status.LOW,
             affected_url="https://a/?k=SuperSecretValue123",
             observed="sent hdr-secret-9",
             why_it_matters="x",
@@ -302,12 +302,12 @@ def test_sign_off_summarises_all_targets():
     result = TargetResult(target="https://a/", host="a")
     module = ModuleResult(module="X")
     module.findings.append(
-        Finding(module="X", title="t", status=Status.ISSUE, affected_url="u", why_it_matters="w")
+        Finding(module="X", title="t", status=Status.MEDIUM, affected_url="u", why_it_matters="w")
     )
     result.modules.append(module)
     Renderer(console).sign_off([result, TargetResult(target="x", host="x", skipped_reason="dns")])
     text = console.export_text()
-    assert "1 target poked" in text and "1 issue" in text and "over to you" in text
+    assert "1 target poked" in text and "1 medium" in text and "over to you" in text
 
 
 @pytest.mark.parametrize(

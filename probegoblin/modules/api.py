@@ -51,6 +51,10 @@ def error_keys(data, depth: int = 0) -> list[str]:
     return found
 
 
+# CORS findings worth pointing to from the API section.
+CORS_PROBLEMS = (Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.MANUAL_CHECK)
+
+
 class APIGoblin(Goblin):
     name = "APIGoblin"
     flag = "api"
@@ -80,12 +84,8 @@ class APIGoblin(Goblin):
             result.findings.extend(self._document(ctx, page))
         result.findings.extend(await self._graphql(ctx, pages))
         cors = ctx.results.get("CORSGoblin")
-        if cors and any(f.status in (Status.ISSUE, Status.MANUAL_CHECK) for f in cors.findings):
-            ids = ", ".join(
-                f.finding_id
-                for f in cors.findings
-                if f.status in (Status.ISSUE, Status.MANUAL_CHECK)
-            )
+        if cors and any(f.status in CORS_PROBLEMS for f in cors.findings):
+            ids = ", ".join(f.finding_id for f in cors.findings if f.status in CORS_PROBLEMS)
             result.findings.append(
                 self.finding(
                     title="CORS results for API paths",
@@ -119,7 +119,7 @@ class APIGoblin(Goblin):
                 self.finding(
                     title="API specification reachable"
                     + ("" if authenticated else " without authentication"),
-                    status=Status.OBSERVATION,
+                    status=Status.INFO if authenticated else Status.LOW,
                     affected_url=url,
                     observed=summary,
                     why_it_matters=(
@@ -138,7 +138,7 @@ class APIGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Swagger UI reachable",
-                    status=Status.OBSERVATION,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=f"Status {page.status}, Swagger UI page",
                     why_it_matters="Interactive API documentation is public.",
@@ -150,7 +150,7 @@ class APIGoblin(Goblin):
             out.append(
                 self.finding(
                     title="GraphiQL IDE reachable",
-                    status=Status.OBSERVATION,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=f"Status {page.status}, GraphiQL page",
                     why_it_matters="An interactive GraphQL console is public.",
@@ -164,7 +164,7 @@ class APIGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="API discloses its version",
-                        status=Status.OBSERVATION,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=shown[:200],
                         why_it_matters="Version details help match the API to known issues.",
@@ -178,7 +178,7 @@ class APIGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Verbose API error body",
-                    status=Status.ISSUE,
+                    status=Status.LOW,
                     affected_url=url,
                     observed=f"Status {page.status}, JSON keys: {', '.join(sorted(set(keys)))}",
                     why_it_matters="Error responses include stack or exception detail.",
@@ -204,7 +204,7 @@ class APIGoblin(Goblin):
                 return [
                     self.finding(
                         title="GraphQL introspection enabled",
-                        status=Status.ISSUE,
+                        status=Status.LOW,
                         affected_url=graphql[0].url,
                         observed=f"GET introspection returned the schema "
                         f"(query type {schema.get('queryType', {}).get('name')})",

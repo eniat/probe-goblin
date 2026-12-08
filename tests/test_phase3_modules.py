@@ -6,7 +6,7 @@ import time
 import pytest
 import respx
 
-from probegoblin.core.models import Status
+from probegoblin.core.models import SEVERITIES, Status
 from probegoblin.core.registry import discover
 from probegoblin.modules import tls as tls_module
 from probegoblin.modules import waf as waf_module
@@ -17,8 +17,8 @@ from probegoblin.modules.waf import WAFGoblin, parse_wafw00f
 from tests.conftest import FIXTURES, TARGET, fast_settings, make_ctx, make_page, run
 
 
-def titles(result, status):
-    return {f.title for f in result.findings if f.status == status}
+def titles(result, *statuses):
+    return {f.title for f in result.findings if f.status in statuses}
 
 
 def fake_tool(tmp_path, monkeypatch, module, name: str, script: str):
@@ -59,15 +59,47 @@ def test_tls_module_with_real_output(tmp_path, monkeypatch):
     fake_tool(tmp_path, monkeypatch, tls_module, "testssl", f'cp "{fixture}" "$2"\n')
     ctx = landing_ctx()
     result = run(TLSGoblin().run(ctx))
-    issues = titles(result, Status.ISSUE)
-    assert {"Certificate chain not trusted", "Certificate does not match the hostname"} <= issues
-    assert "Certificate expiry date" not in issues  # merged into Certificate expiry
+    medium = titles(result, Status.MEDIUM)
+    assert {"Certificate chain not trusted", "Certificate does not match the hostname"} <= medium
+    assert "Certificate expiry date" not in titles(result, *SEVERITIES)  # merged into expiry
+    assert "Certificate expiry" in titles(result, Status.INFO)  # 29 days left, not expired
+    assert "No certificate revocation information" in titles(result, Status.INFO)
+    assert "Certificate has no subjectAltName" in titles(result, Status.LOW)
     assert "TLS 1.2, 1.3" in ctx.summary["tls"]
     hsts = [f for f in result.findings if "HSTS" in f.title or "BREACH" in f.title]
     assert hsts == []  # owned by HeaderGoblin and CompressionGoblin
-    issue = [f for f in result.findings if f.status == Status.ISSUE][0]
-    assert issue.reproduce[0].startswith("testssl -S ")
+    chain = [f for f in result.findings if f.title == "Certificate chain not trusted"][0]
+    assert chain.reproduce[0].startswith("testssl -S ")
+    assert "Rating: testssl.sh CRITICAL (bold red), raised here as MEDIUM." in chain.why_it_matters
+    ciphers = [f for f in result.findings if f.title == "Weaker ciphers offered"]
+    assert len(ciphers) == 1 and ciphers[0].status == Status.LOW
+    assert (
+        ciphers[0]
+        .observed.splitlines()[0]
+        .startswith("LOW (testssl LOW) Obsoleted ciphers (CBC, no AEAD): offered")
+    )
+    assert ciphers[0].observed.count("\n") == 2  # the CBC group and both CBC ciphers
+    assert not any("cipherlist_" in f.title for f in result.findings)
     assert result.tables[0].rows
+
+
+def test_tls_levels_and_private_ca():
+    item = tls_module.Item(
+        "cert_chain_of_trust", "", "CRITICAL", "failed (self signed CA in chain)."
+    )
+    assert tls_module.level_of(item)[0] == Status.LOW
+    item = tls_module.Item("cert_chain_of_trust", "", "CRITICAL", "failed (self signed).")
+    assert tls_module.level_of(item) == (Status.MEDIUM, "")
+    item = tls_module.Item("cert_expirationStatus", "", "CRITICAL", "expired")
+    assert tls_module.level_of(item)[0] == Status.MEDIUM
+    assert tls_module.level_of(tls_module.Item("heartbleed", "", "HIGH", "VULNERABLE"))[0] == (
+        Status.CRITICAL
+    )
+    assert tls_module.level_of(tls_module.Item("BEAST_CBC_TLS1", "", "LOW", "x"))[0] == Status.LOW
+    # unlisted ids keep testssl's rating
+    assert tls_module.level_of(tls_module.Item("cert_extlifeSpan", "", "HIGH", "x"))[0] == (
+        Status.HIGH
+    )
 
 
 def test_tls_table_is_coloured_and_grouped(tmp_path, monkeypatch):
@@ -101,7 +133,7 @@ def test_tls_wildcard_certificate_flagged(tmp_path, monkeypatch):
     result = run(TLSGoblin().run(ctx))
     wildcard = [f for f in result.findings if f.title == "Wildcard certificate in use"]
     assert len(wildcard) == 1
-    assert wildcard[0].status == Status.OBSERVATION
+    assert wildcard[0].status == Status.INFO
     assert wildcard[0].observed == "Certificate names *.example.com"
     assert (
         wildcard[0]
@@ -275,9 +307,7 @@ def test_direct_ip_access():
     rows = dict(result.tables[0].rows)
     assert rows["http://192.0.2.10/"] == "serves the same application"
     assert rows["https://192.0.2.10/"].startswith("responds with different content")
-    assert "Direct IP access possible, serves the same application" in titles(
-        result, Status.OBSERVATION
-    )
+    assert "Direct IP access possible, serves the same application" in titles(result, Status.INFO)
 
 
 # Order
@@ -297,12 +327,17 @@ def test_ids_number_problems_first():
 
     goblin = MethodsGoblin()
     result = ModuleResult(module="x")
-    for status in (Status.OK, Status.ISSUE, Status.OBSERVATION):
+    for status in (Status.OK, Status.INFO, Status.OBSERVATION, Status.HIGH):
         result.findings.append(
             goblin.finding(title=status.value, status=status, affected_url="u", why_it_matters="w")
         )
     assign_ids(goblin, result)
-    assert [(f.finding_id, f.status) for f in result.findings][0] == ("MTH-001", Status.ISSUE)
+    assert [(f.finding_id, f.status) for f in result.findings] == [
+        ("MTH-001", Status.HIGH),
+        ("MTH-002", Status.INFO),
+        ("MTH-003", Status.OBSERVATION),
+        ("MTH-004", Status.OK),
+    ]
 
 
 def test_no_tool_runs_concurrently(tmp_path):

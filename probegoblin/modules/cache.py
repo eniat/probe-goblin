@@ -114,10 +114,10 @@ class CacheGoblin(Goblin):
         shared = "public" in cc or (max_age(cc, "s-maxage") or 0) > 0
         stores = "no-store" not in cc
         if "public" in cc and "private" in cc:
-            add(Status.OBSERVATION, "Conflicting Cache-Control directives", "public and private.")
+            add(Status.INFO, "Conflicting Cache-Control directives", "public and private.")
         if "no-store" in cc and ((max_age(cc) or 0) > 0 or "public" in cc):
             add(
-                Status.OBSERVATION,
+                Status.INFO,
                 "Conflicting Cache-Control directives",
                 "no-store is combined with directives that allow caching. Browsers honour "
                 "no-store, but intermediary caches may not agree.",
@@ -125,7 +125,7 @@ class CacheGoblin(Goblin):
             )
         if shared and stores:
             add(
-                Status.ISSUE,
+                Status.LOW,
                 "Sensitive page cacheable by shared caches",
                 "public or s-maxage lets proxies and CDNs store the response and serve it to "
                 "other users.",
@@ -133,14 +133,14 @@ class CacheGoblin(Goblin):
             )
         elif stores and (max_age(cc) or 0) > 0 and "private" not in cc:
             add(
-                Status.ISSUE if sensitive else Status.OBSERVATION,
+                Status.INFO,
                 "Sensitive page cacheable for a long time",
                 f"max-age={cc['max-age']} lets caches keep the response.",
                 "Send Cache-Control: no-store.",
             )
         elif stores and "no-cache" in cc:
             add(
-                Status.ISSUE if sensitive else Status.OBSERVATION,
+                Status.INFO,
                 "no-cache used without no-store",
                 "no-cache still lets the browser and caches store the response; it only forces "
                 "revalidation before reuse.",
@@ -150,14 +150,14 @@ class CacheGoblin(Goblin):
             heuristic = page.header("last-modified") or page.header("expires")
             if page.header("pragma") and "no-cache" in page.header("pragma").lower():
                 add(
-                    Status.OBSERVATION,
+                    Status.INFO,
                     "Only Pragma: no-cache set",
                     "Pragma is an HTTP/1.0 request header; modern caches ignore it on responses.",
                     "Send Cache-Control: no-store.",
                 )
             elif sensitive:
                 add(
-                    Status.ISSUE if heuristic else Status.OBSERVATION,
+                    Status.INFO,
                     "No Cache-Control on sensitive page",
                     "Without Cache-Control, browsers and proxies decide for themselves"
                     + (
@@ -169,7 +169,7 @@ class CacheGoblin(Goblin):
                 )
         elif stores and sensitive:
             add(
-                Status.OBSERVATION,
+                Status.INFO,
                 "Sensitive page without no-store",
                 "The response may be written to the browser cache.",
                 "Send Cache-Control: no-store.",
@@ -195,7 +195,7 @@ class CacheGoblin(Goblin):
         return [
             self.finding(
                 title="Inconsistent caching policy across sensitive pages",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=first,
                 observed=lines,
                 why_it_matters="Some sensitive pages are protected and others are not.",
@@ -245,7 +245,7 @@ class CacheGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="Caching differs between authenticated and anonymous responses",
-                        status=Status.OBSERVATION,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=f"With session: {auth_cc}\nWithout session: {anon_cc}",
                         why_it_matters="Informational. Check the authenticated policy is the "

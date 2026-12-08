@@ -57,7 +57,7 @@ class RobotsGoblin(Goblin):
             result.findings.append(
                 self.finding(
                     title="Interesting robots.txt entries",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=robots_url,
                     observed="\n".join(lines[:25]),
                     why_it_matters=(
@@ -72,7 +72,7 @@ class RobotsGoblin(Goblin):
             result.findings.append(
                 self.finding(
                     title="Interesting sitemap entries",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=store.sitemaps[0].url if store.sitemaps else robots_url,
                     observed="\n".join(sitemap[:25]),
                     why_it_matters="Informational. These URLs are published in the sitemap.",

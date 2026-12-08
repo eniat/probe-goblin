@@ -247,7 +247,7 @@ class TechnologyGoblin(Goblin):
         if lower in DEBUG_HEADERS:
             return self.finding(
                 title=f"{key} header present",
-                status=Status.ISSUE,
+                status=Status.MEDIUM,
                 affected_url=url,
                 observed=f"{key}: {value}",
                 expected="No debug headers in production responses",
@@ -261,7 +261,7 @@ class TechnologyGoblin(Goblin):
         if lower in TIMING_HEADERS:
             return self.finding(
                 title=f"{key} header discloses {TIMING_HEADERS[lower]}",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=url,
                 observed=f"{key}: {value}",
                 why_it_matters="Timing detail can help an attacker compare code paths.",
@@ -273,7 +273,7 @@ class TechnologyGoblin(Goblin):
         if VERSION_IN_VALUE.search(value):
             return self.finding(
                 title=f"Version disclosed in {key} header",
-                status=Status.ISSUE,
+                status=Status.LOW,
                 affected_url=url,
                 observed=f"{key}: {value}",
                 expected=f"No version in {key}",
@@ -286,7 +286,7 @@ class TechnologyGoblin(Goblin):
             )
         return self.finding(
             title=f"{key} header names the {DISCLOSURE_HEADERS[lower]}",
-            status=Status.OBSERVATION,
+            status=Status.INFO,
             affected_url=url,
             observed=f"{key}: {value}",
             why_it_matters="Names the product without a version. Useful for fingerprinting only.",
@@ -312,7 +312,7 @@ class TechnologyGoblin(Goblin):
             return [
                 self.finding(
                     title=f"Favicon matches the default {match['product']} favicon",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=f"mmh3 {value}, the favicon shipped with {match['product']}",
                     why_it_matters="Identifies the product even when headers are stripped.",

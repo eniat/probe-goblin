@@ -9,7 +9,7 @@ import httpx
 
 from probegoblin.core import jsruntime
 from probegoblin.core.context import TargetContext
-from probegoblin.core.models import Finding, ModuleResult, Status, Table
+from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
@@ -53,6 +53,32 @@ class Library:
 
 def _key(npm: str | None, name: str) -> str:
     return (npm or name).lower()
+
+
+ADVISORY_LEVELS = {
+    "CRITICAL": Status.CRITICAL,
+    "HIGH": Status.HIGH,
+    "MODERATE": Status.MEDIUM,
+    "MEDIUM": Status.MEDIUM,
+    "LOW": Status.LOW,
+}
+
+
+def vuln_level(vulns) -> Status:
+    """Worst of the CVSS bands (9 critical, 7 high, 4 medium, else low) and advisory
+    severities. MEDIUM when neither is known."""
+    levels = []
+    for vuln in vulns:
+        score = vuln.cvss_score
+        if score is not None:
+            levels.append(
+                Status.CRITICAL
+                if score >= 9
+                else Status.HIGH if score >= 7 else Status.MEDIUM if score >= 4 else Status.LOW
+            )
+        elif vuln.severity and vuln.severity.upper() in ADVISORY_LEVELS:
+            levels.append(ADVISORY_LEVELS[vuln.severity.upper()])
+    return worst(levels) if levels else Status.MEDIUM
 
 
 class JSGoblin(Goblin):
@@ -297,13 +323,14 @@ class JSGoblin(Goblin):
             out.append(
                 self.finding(
                     title=f"{lib.name} {version} has known vulnerabilities",
-                    status=Status.ISSUE,
+                    status=vuln_level(vulns),
                     affected_url=source,
                     observed=f"Detected by {method}\n" + "\n".join(lines),
                     expected=f"{target} or later" if target else None,
                     why_it_matters=(
                         "The detected version is inside the published affected range. Whether "
-                        "each issue is exploitable depends on how the library is used."
+                        "each issue is exploitable depends on how the library is used. Rated "
+                        "from the highest CVSS score or advisory severity listed."
                     ),
                     remediation=(
                         f"Upgrade {lib.name} to {target} or later"
@@ -324,7 +351,7 @@ class JSGoblin(Goblin):
                 self.finding(
                     title=f"{lib.name} {version} is "
                     + ("end of life" if eol and eol.startswith("EOL") else "outdated"),
-                    status=Status.OBSERVATION,
+                    status=Status.LOW if eol and eol.startswith("EOL") else Status.INFO,
                     affected_url=source,
                     observed=f"Detected {version} by {method}; latest {latest or 'unknown'}"
                     + (f"; {eol}" if eol else ""),
@@ -369,7 +396,7 @@ class JSGoblin(Goblin):
         return [
             self.finding(
                 title="Third-party scripts without Subresource Integrity",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=first_page,
                 observed="\n".join(missing[:15]),
                 why_it_matters=(

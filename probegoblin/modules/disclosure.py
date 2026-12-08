@@ -38,6 +38,10 @@ def _text(page: Page) -> str:
     return page.text
 
 
+# Checks that come with a "confirm in Burp" manual step.
+PROBLEMS = (Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.MANUAL_CHECK)
+
+
 def _json(page: Page):
     try:
         return json.loads(page.body)
@@ -64,7 +68,7 @@ def c_git(page: Page) -> Check | None:
     if text.startswith("ref: refs/") or re.fullmatch(r"[0-9a-f]{40}", text):
         return Check(
             "Git repository exposed",
-            Status.ISSUE,
+            Status.HIGH,
             "The .git directory is served, so source code and history can usually be rebuilt.",
             "Block access to /.git at the web server and remove it from the web root.",
             text[:60],
@@ -80,7 +84,7 @@ def c_env(page: Page) -> Check | None:
         names = ", ".join(name for name, _ in lines[:8])
         return Check(
             ".env file exposed",
-            Status.ISSUE,
+            Status.HIGH,
             "Environment files usually hold database passwords, API keys and app secrets.",
             "Remove .env from the web root, block dotfiles, and rotate every secret in it.",
             f"{len(lines)} KEY=value lines: {names}",
@@ -92,18 +96,20 @@ def c_ds_store(page: Page) -> Check | None:
     if page.body.startswith(b"\x00\x00\x00\x01Bud1"):
         return Check(
             ".DS_Store file exposed",
-            Status.ISSUE,
+            Status.LOW,
             "macOS folder metadata lists file and folder names in the directory.",
             "Delete .DS_Store files from the web root and block dotfiles.",
         )
     return None
 
 
-def _marker(title: str, markers: list[str], why: str, fix: str) -> Callable[[Page], Check | None]:
+def _marker(
+    title: str, status: Status, markers: list[str], why: str, fix: str
+) -> Callable[[Page], Check | None]:
     def rule(page: Page) -> Check | None:
         text = _text(page)
         if any(m.lower() in text.lower() for m in markers):
-            return Check(title, Status.ISSUE, why, fix)
+            return Check(title, status, why, fix)
         return None
 
     return rule
@@ -115,7 +121,7 @@ def c_phpinfo(page: Page) -> Check | None:
         version = re.search(r"PHP Version\s*(?:</[^>]+>\s*<[^>]+>)?\s*([\d.]+)", text)
         return Check(
             "phpinfo() page exposed",
-            Status.ISSUE,
+            Status.LOW,
             "Shows the PHP version, configuration, loaded modules, paths and environment.",
             "Remove the file from production.",
             f"PHP {version.group(1)}" if version else "",
@@ -127,7 +133,7 @@ def c_web_config(page: Page) -> Check | None:
     if "<configuration" in _text(page) and not page.is_html:
         return Check(
             "web.config exposed",
-            Status.ISSUE,
+            Status.HIGH,
             "IIS configuration can contain connection strings and machine keys.",
             "Block access to web.config (IIS blocks it by default).",
         )
@@ -141,13 +147,13 @@ def c_crossdomain(page: Page) -> Check | None:
     if re.search(r"<allow-access-from[^>]+domain=[\"']\*[\"']", text):
         return Check(
             "crossdomain.xml allows any domain",
-            Status.ISSUE,
+            Status.LOW,
             "Flash and some legacy clients would let any site read responses.",
             "Restrict allow-access-from to trusted domains, or remove the file.",
         )
     return Check(
         "crossdomain.xml present",
-        Status.OBSERVATION,
+        Status.INFO,
         "Restricted policy; listed domains are trusted by legacy clients.",
         "Remove the file if nothing uses it.",
         excerpt(page, 200),
@@ -161,13 +167,13 @@ def c_clientaccess(page: Page) -> Check | None:
     if re.search(r"<domain[^>]+uri=[\"']\*[\"']", text):
         return Check(
             "clientaccesspolicy.xml allows any domain",
-            Status.ISSUE,
+            Status.LOW,
             "Silverlight clients from any site could read responses.",
             "Restrict the policy to trusted domains, or remove the file.",
         )
     return Check(
         "clientaccesspolicy.xml present",
-        Status.OBSERVATION,
+        Status.INFO,
         "Restricted policy.",
         "Remove the file if nothing uses it.",
     )
@@ -178,7 +184,7 @@ def c_zip(page: Page) -> Check | None:
         size = page.header("content-length")
         return Check(
             "Backup archive downloadable",
-            Status.ISSUE,
+            Status.HIGH,
             "Archives in the web root often contain source code or data.",
             "Remove backup files from the web root.",
             f"ZIP signature confirmed (first 4 KB read only){f', {size} bytes' if size else ''}",
@@ -195,7 +201,7 @@ def c_wp_users(page: Page) -> Check | None:
         if slugs:
             return Check(
                 "WordPress users listed by the REST API",
-                Status.ISSUE,
+                Status.LOW,
                 "Usernames help password guessing against wp-login.php and XML-RPC.",
                 "Restrict /wp-json/wp/v2/users to authenticated users.",
                 f"{len(slugs)} users in the first 4 KB: {', '.join(slugs[:3])}",
@@ -207,7 +213,7 @@ def c_xmlrpc(page: Page) -> Check | None:
     if "XML-RPC server accepts POST requests only" in _text(page):
         return Check(
             "WordPress XML-RPC enabled",
-            Status.OBSERVATION,
+            Status.LOW,
             "XML-RPC allows many login attempts per request and pingbacks. Not tested (POST).",
             "Disable XML-RPC if it is not used.",
         )
@@ -218,7 +224,7 @@ def c_php_log(page: Page) -> Check | None:
     if re.search(r"PHP (Fatal error|Warning|Notice|Deprecated|Parse error)", _text(page)):
         return Check(
             "WordPress debug log exposed",
-            Status.ISSUE,
+            Status.MEDIUM,
             "PHP logs reveal file paths, plugin names and sometimes data.",
             "Set WP_DEBUG_LOG off or move the log outside the web root.",
         )
@@ -230,7 +236,7 @@ def c_drupal_changelog(page: Page) -> Check | None:
     if match and not page.is_html:
         return Check(
             "Drupal changelog exposes the version",
-            Status.ISSUE,
+            Status.LOW,
             "The exact Drupal version can be matched against known vulnerabilities.",
             "Block or remove CHANGELOG.txt.",
             f"Drupal {match.group(1)}",
@@ -243,7 +249,7 @@ def c_joomla_manifest(page: Page) -> Check | None:
     if match and "joomla" in _text(page).lower():
         return Check(
             "Joomla manifest exposes the version",
-            Status.ISSUE,
+            Status.LOW,
             "The exact Joomla version can be matched against known vulnerabilities.",
             "Block access to /administrator/manifests/.",
             f"Joomla {match.group(1)}",
@@ -257,7 +263,7 @@ def c_actuator_index(page: Page) -> Check | None:
         names = sorted(k for k in data["_links"] if k != "self")
         return Check(
             "Spring Boot Actuator endpoints exposed",
-            Status.ISSUE,
+            Status.MEDIUM,
             "Actuator endpoints can reveal configuration, environment, mappings and heap dumps.",
             "Expose only health (without details) and require authentication for the rest.",
             f"Endpoints: {', '.join(names[:15])}",
@@ -271,7 +277,7 @@ def c_actuator_health(page: Page) -> Check | None:
         detailed = "components" in data or "details" in data
         return Check(
             "Spring Boot health endpoint" + (" shows component details" if detailed else ""),
-            Status.ISSUE if detailed else Status.OBSERVATION,
+            Status.LOW if detailed else Status.INFO,
             (
                 "Component details reveal databases, disk and downstream services."
                 if detailed
@@ -289,7 +295,7 @@ def c_actuator_env(page: Page) -> Check | None:
     if (isinstance(data, dict) and "propertySources" in data) or '"propertySources"' in text:
         return Check(
             "Spring Boot environment endpoint exposed",
-            Status.ISSUE,
+            Status.HIGH,
             "/actuator/env lists configuration properties, which can include credentials.",
             "Disable or protect the env endpoint.",
         )
@@ -306,7 +312,7 @@ def c_heapdump(page: Page) -> Check | None:
         size = page.header("content-length")
         return Check(
             "Spring Boot heap dump downloadable",
-            Status.ISSUE,
+            Status.CRITICAL,
             "A heap dump holds memory contents: sessions, credentials and keys. Checked with "
             "HEAD only, nothing was downloaded.",
             "Disable the heapdump endpoint.",
@@ -320,7 +326,7 @@ def c_ignition(page: Page) -> Check | None:
     if isinstance(data, dict) and "can_execute_commands" in data:
         return Check(
             "Laravel Ignition exposed",
-            Status.ISSUE,
+            Status.HIGH,
             "Ignition runs in debug mode. Older Ignition versions are affected by "
             "CVE-2021-3129 (remote code execution).",
             "Set APP_DEBUG=false and remove Ignition from production.",
@@ -335,7 +341,7 @@ def c_laravel_log(page: Page) -> Check | None:
     ):
         return Check(
             "Laravel log file exposed",
-            Status.ISSUE,
+            Status.MEDIUM,
             "Application logs reveal stack traces, paths and sometimes data or secrets.",
             "Serve only the public directory, never storage/.",
         )
@@ -351,7 +357,7 @@ def c_status_only(page: Page) -> Check | None:
         }[page.status]
         return Check(
             "Tomcat Manager present",
-            Status.ISSUE if page.status == 200 else Status.OBSERVATION,
+            Status.MEDIUM if page.status == 200 else Status.INFO,
             f"The manager application is {meaning}. It can deploy code.",
             "Remove the manager application or restrict it to admin networks.",
             f"Status {page.status} (status recorded only)",
@@ -365,12 +371,14 @@ RULES: dict[str, Callable[[Page], Check | None]] = {
     "ds_store": c_ds_store,
     "server_status": _marker(
         "Apache server-status exposed",
+        Status.LOW,
         ["Apache Server Status for"],
         "Lists current requests, client IPs and URLs being served.",
         "Restrict /server-status to localhost or admin networks.",
     ),
     "server_info": _marker(
         "Apache server-info exposed",
+        Status.LOW,
         ["Apache Server Information"],
         "Shows the full Apache configuration and modules.",
         "Disable mod_info or restrict it.",
@@ -392,6 +400,7 @@ RULES: dict[str, Callable[[Page], Check | None]] = {
     "ignition": c_ignition,
     "telescope": _marker(
         "Laravel Telescope exposed",
+        Status.HIGH,
         ["Laravel Telescope", "telescope-app"],
         "Telescope shows requests, queries, exceptions and logs.",
         "Restrict Telescope to local environments or authorised users.",
@@ -399,24 +408,28 @@ RULES: dict[str, Callable[[Page], Check | None]] = {
     "laravel_log": c_laravel_log,
     "symfony_profiler": _marker(
         "Symfony profiler exposed",
+        Status.HIGH,
         ["Symfony Profiler", "sf-toolbar"],
         "The profiler records requests, headers, cookies and database queries.",
         "Disable the profiler in production.",
     ),
     "symfony_dev": _marker(
         "Symfony development front controller exposed",
+        Status.HIGH,
         ["sf-toolbar", "Symfony Exception", "Symfony\\Component"],
         "The dev environment runs with debug output and the profiler.",
         "Remove app_dev.php from production.",
     ),
     "elmah": _marker(
         "ELMAH error log exposed",
+        Status.HIGH,
         ["Error Log for"],
         "ELMAH lists exceptions with request details, often including cookies.",
         "Restrict elmah.axd to administrators (allowRemoteAccess=false).",
     ),
     "trace_axd": _marker(
         "ASP.NET trace viewer exposed",
+        Status.HIGH,
         ["Application Trace"],
         "Trace output includes request details, headers, cookies and session state.",
         'Disable tracing (<trace enabled="false">).',
@@ -444,37 +457,37 @@ ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
     (
         "Directory listing enabled",
         re.compile(r"<title>\s*Index of /|<h1>Directory listing for /", re.I),
-        Status.ISSUE,
+        Status.LOW,
         "Directory contents are listed, exposing file names.",
     ),
     (
         "Django debug page",
         re.compile(r"You're seeing this error because you have <code>DEBUG = True</code>"),
-        Status.ISSUE,
+        Status.MEDIUM,
         "Debug mode shows settings, paths and source code.",
     ),
     (
         "Laravel or Whoops debug page",
         re.compile(r"Whoops, looks like something went wrong|ignition-|class=\"exception_title\""),
-        Status.ISSUE,
+        Status.MEDIUM,
         "Debug error pages show source code, environment and stack traces.",
     ),
     (
         "ASP.NET detailed error page",
         re.compile(r"Server Error in '[^']*' Application|<b> Stack Trace: </b>"),
-        Status.ISSUE,
+        Status.LOW,
         "Detailed errors show stack traces and source lines.",
     ),
     (
         "Java stack trace",
         re.compile(r"\bat [\w$.]+\([\w$]+\.java:\d+\)|Exception in thread \""),
-        Status.ISSUE,
+        Status.LOW,
         "Stack traces reveal classes, libraries and internal structure.",
     ),
     (
         "Python traceback",
         re.compile(r"Traceback \(most recent call last\):"),
-        Status.ISSUE,
+        Status.LOW,
         "Tracebacks reveal source paths and code.",
     ),
     (
@@ -483,25 +496,25 @@ ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
             r"<b>(Fatal error|Warning|Parse error|Notice)</b>:.{0,200}? in <b>/|Stack trace:\s*#0",
             re.S,
         ),
-        Status.ISSUE,
+        Status.LOW,
         "PHP errors reveal file paths and code structure.",
     ),
     (
         "Node.js stack trace",
         re.compile(r"\n\s+at [\w.<>]+ \((?:/|[A-Z]:\\)[^)]+\.js:\d+:\d+\)"),
-        Status.ISSUE,
+        Status.LOW,
         "Stack traces reveal file paths and modules.",
     ),
     (
         "Rails error page",
         re.compile(r"Action Controller: Exception caught|ActionController::RoutingError"),
-        Status.ISSUE,
+        Status.LOW,
         "Rails debug pages reveal routes and source.",
     ),
     (
         "Spring Whitelabel error page",
         re.compile(r"Whitelabel Error Page"),
-        Status.OBSERVATION,
+        Status.INFO,
         "Identifies Spring Boot. No stack trace by itself.",
     ),
     (
@@ -509,7 +522,7 @@ ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
         re.compile(
             r"(/var/www/|/home/\w+/|/usr/local/\w+/|/opt/\w+/|[CD]:\\(?:inetpub|Users|Windows)\\)"
         ),
-        Status.OBSERVATION,
+        Status.INFO,
         "Server file paths help an attacker map the system.",
     ),
     (
@@ -518,7 +531,7 @@ ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
             r"Welcome to nginx!|Apache2 (Ubuntu|Debian) Default Page|<h1>It works!</h1>|"
             r"<title>IIS Windows Server</title>|Test Page for the Apache HTTP Server",
         ),
-        Status.OBSERVATION,
+        Status.INFO,
         "A default install page suggests an unconfigured or forgotten virtual host.",
     ),
 ]
@@ -642,7 +655,7 @@ class DisclosureGoblin(Goblin):
                         "Confirm the content in Burp. Do not download whole files unless the "
                         "engagement allows it."
                     ]
-                    if check.status in (Status.ISSUE, Status.MANUAL_CHECK)
+                    if check.status in PROBLEMS
                     else []
                 ),
             )
@@ -655,7 +668,7 @@ class DisclosureGoblin(Goblin):
         ):
             return self.finding(
                 title=f"{path} exists but is forbidden",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=url,
                 observed=f"403 here, {dot_baseline} for a random dotfile",
                 why_it_matters="The different status suggests the file exists. Access is blocked.",
@@ -676,7 +689,7 @@ class DisclosureGoblin(Goblin):
             return [
                 self.finding(
                     title="security.txt not present",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed="No security.txt at /.well-known/security.txt or /security.txt",
                     why_it_matters="Researchers have no published way to report vulnerabilities.",
@@ -713,7 +726,7 @@ class DisclosureGoblin(Goblin):
             return [
                 self.finding(
                     title="security.txt has problems",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=url,
                     observed=f"{'; '.join(problems)}\n{summary}",
                     why_it_matters="Clients may ignore or distrust an incomplete or expired file.",
@@ -746,7 +759,7 @@ class DisclosureGoblin(Goblin):
                 out.append(
                     self.finding(
                         title="JavaScript source map publicly accessible",
-                        status=Status.ISSUE,
+                        status=Status.LOW,
                         affected_url=url,
                         observed="Source map JSON confirmed in the first 1 KB"
                         + (f"\nFirst source: {sources[0]}" if sources else ""),
@@ -784,7 +797,7 @@ class DisclosureGoblin(Goblin):
                         why_it_matters=why,
                         remediation=(
                             "Turn off debug output and use generic error pages."
-                            if status == Status.ISSUE
+                            if status != Status.INFO
                             else None
                         ),
                         reproduce=[ctx.curl(page.url, "-s") + f" | grep -c {_grep_word(title)}"],

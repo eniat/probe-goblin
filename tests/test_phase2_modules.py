@@ -28,8 +28,11 @@ def statuses(result):
     return {(f.title, f.status) for f in result.findings}
 
 
-def titles(result, status):
-    return {f.title for f in result.findings if f.status == status}
+PROBLEMS = (Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW)
+
+
+def titles(result, *statuses):
+    return {f.title for f in result.findings if f.status in statuses}
 
 
 # CacheGoblin
@@ -42,28 +45,28 @@ def cache_run(headers, settings=None):
     return run(CacheGoblin().run(ctx))
 
 
-def test_cache_public_on_login_is_issue():
+def test_cache_public_on_login_is_low():
     result = cache_run([("Cache-Control", "public, max-age=3600")])
-    assert "Sensitive page cacheable by shared caches" in titles(result, Status.ISSUE)
+    assert "Sensitive page cacheable by shared caches" in titles(result, Status.LOW)
 
 
 def test_cache_no_cache_without_no_store():
     result = cache_run([("Cache-Control", "no-cache")])
-    assert "no-cache used without no-store" in titles(result, Status.ISSUE)
+    assert "no-cache used without no-store" in titles(result, Status.INFO)
 
 
 def test_cache_no_store_is_ok():
     result = cache_run([("Cache-Control", "no-store")])
-    assert titles(result, Status.ISSUE) == set()
+    assert titles(result, *PROBLEMS, Status.INFO) == set()
     assert "Caching of sensitive page" in titles(result, Status.OK)
 
 
 def test_cache_missing_header_judged_by_content():
     result = cache_run([("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")])
-    assert "No Cache-Control on sensitive page" in titles(result, Status.ISSUE)
+    assert "No Cache-Control on sensitive page" in titles(result, Status.INFO)
     plain = make_page(f"{TARGET}account", body="<title>Account</title>")
     ctx = make_ctx([make_page(TARGET, source="landing"), plain])
-    assert titles(run(CacheGoblin().run(ctx)), Status.ISSUE) == set()
+    assert titles(run(CacheGoblin().run(ctx)), *PROBLEMS, Status.INFO) == set()
 
 
 @respx.mock
@@ -80,17 +83,18 @@ def test_cache_compares_without_session():
 # CompressionGoblin
 
 
-def test_breach_manual_check_only_with_token():
+def test_breach_info_only_with_token():
     page = make_page(
         f"{TARGET}login", headers=[("Content-Encoding", "gzip")], body=LOGIN_HTML, source="landing"
     )
     result = run(CompressionGoblin().run(make_ctx([page])))
-    assert "BREACH conditions may be present" in titles(result, Status.MANUAL_CHECK)
+    hit = [f for f in result.findings if f.title == "BREACH conditions may be present"]
+    assert hit and hit[0].status == Status.INFO and hit[0].manual_steps
     plain = make_page(
         TARGET, headers=[("Content-Encoding", "gzip")], body="<p>hi</p>", source="landing"
     )
     result = run(CompressionGoblin().run(make_ctx([plain])))
-    assert titles(result, Status.MANUAL_CHECK) == set()
+    assert titles(result, Status.INFO) == set()
     assert "HTTP compression enabled (gzip)" in titles(result, Status.OBSERVATION)
 
 
@@ -116,12 +120,13 @@ def test_cors_reflection_with_credentials():
 
     respx.get(TARGET).mock(side_effect=respond)
     result = run(CORSGoblin().run(cors_ctx()))
-    issues = titles(result, Status.ISSUE)
+    issues = titles(result, Status.MEDIUM)
     assert "CORS reflects any origin with credentials" in issues
     assert "CORS accepts the null origin with credentials" in issues
-    assert "Reflected CORS response without Vary: Origin" in titles(result, Status.OBSERVATION)
-    hit = [f for f in result.findings if f.status == Status.ISSUE][0]
+    assert "Reflected CORS response without Vary: Origin" in titles(result, Status.INFO)
+    hit = [f for f in result.findings if f.status == Status.MEDIUM][0]
     assert hit.manual_steps and "valid session cookie" in hit.manual_steps[0]
+    assert "Raise to HIGH" in hit.why_it_matters
     origins = {c.request.headers["origin"] for c in respx.calls}
     assert origins == {
         "https://probegoblin.invalid",
@@ -142,24 +147,22 @@ def test_cors_suffix_only_validation():
 
     respx.get(TARGET).mock(side_effect=respond)
     result = run(CORSGoblin().run(cors_ctx()))
-    assert "CORS origin check can be bypassed with a crafted domain" in titles(
-        result, Status.OBSERVATION
-    )
+    assert "CORS origin check can be bypassed with a crafted domain" in titles(result, Status.LOW)
 
 
 @respx.mock
 def test_cors_clean():
     respx.get(TARGET).respond(200)
     result = run(CORSGoblin().run(cors_ctx()))
-    assert titles(result, Status.ISSUE) == set() and titles(result, Status.OBSERVATION) == set()
+    assert titles(result, *PROBLEMS, Status.INFO, Status.OBSERVATION) == set()
 
 
 @respx.mock
-def test_cors_wildcard_is_observation():
+def test_cors_wildcard_is_info():
     respx.get(TARGET).respond(200, headers={"Access-Control-Allow-Origin": "*"})
     result = run(CORSGoblin().run(cors_ctx()))
-    assert "CORS allows any origin (wildcard)" in titles(result, Status.OBSERVATION)
-    assert titles(result, Status.ISSUE) == set()
+    assert "CORS allows any origin (wildcard)" in titles(result, Status.INFO)
+    assert titles(result, *PROBLEMS) == set()
 
 
 # RedirectGoblin
@@ -171,14 +174,14 @@ def test_http_redirects_permanently_to_https():
     respx.get(TARGET).respond(200)
     result = run(RedirectGoblin().run(make_ctx([make_page(TARGET, source="landing")])))
     assert "HTTP redirects to HTTPS" in titles(result, Status.OK)
-    assert titles(result, Status.ISSUE) == set()
+    assert titles(result, *PROBLEMS) == set()
 
 
 @respx.mock
 def test_http_served_without_redirect():
     respx.get("http://app.example.com/").respond(200, html="<title>Home</title>")
     result = run(RedirectGoblin().run(make_ctx([make_page(TARGET, source="landing")])))
-    assert "Site served over plain HTTP without redirect" in titles(result, Status.ISSUE)
+    assert "Site served over plain HTTP without redirect" in titles(result, Status.MEDIUM)
 
 
 @respx.mock
@@ -193,9 +196,9 @@ def test_temporary_redirect_and_mixed_content():
     ctx = make_ctx([landing])
     ctx.store.url_params.append((TARGET, f"{TARGET}x?redirect_uri=/y", "redirect_uri"))
     result = run(RedirectGoblin().run(ctx))
-    assert "HTTP to HTTPS redirect is not permanent" in titles(result, Status.OBSERVATION)
-    assert {"Active mixed content", "Form submits over plain HTTP"} <= titles(result, Status.ISSUE)
-    assert "Passive mixed content" in titles(result, Status.OBSERVATION)
+    assert "HTTP to HTTPS redirect is not permanent" in titles(result, Status.INFO)
+    assert {"Active mixed content", "Form submits over plain HTTP"} <= titles(result, Status.MEDIUM)
+    assert "Passive mixed content" in titles(result, Status.LOW)
     manual = [f for f in result.findings if f.status == Status.MANUAL_CHECK]
     assert manual and "redirect_uri" in manual[0].title and manual[0].manual_steps
 
@@ -210,7 +213,7 @@ def test_https_to_http_downgrade():
     )
     ctx = make_ctx([make_page(TARGET, source="landing"), page])
     findings = RedirectGoblin()._downgrades(ctx)
-    assert findings and findings[0].status == Status.ISSUE
+    assert findings and findings[0].status == Status.MEDIUM
 
 
 # HostGoblin
@@ -274,12 +277,8 @@ def test_disclosure_confirms_content():
     respx.route(host="app.example.com").respond(404, text="nope")
     ctx = disclosure_ctx(tech=["WordPress"])
     result = run(DisclosureGoblin().run(ctx))
-    issues = titles(result, Status.ISSUE)
-    assert {
-        "Git repository exposed",
-        ".env file exposed",
-        "WordPress users listed by the REST API",
-    } <= issues
+    assert {"Git repository exposed", ".env file exposed"} <= titles(result, Status.HIGH)
+    assert "WordPress users listed by the REST API" in titles(result, Status.LOW)
     env = [f for f in result.findings if f.title == ".env file exposed"][0]
     assert AWS not in env.observed and "IOSFODNN" not in env.observed
     assert "security.txt" in titles(result, Status.OK)
@@ -295,7 +294,7 @@ def test_disclosure_soft_404_catch_all_reports_nothing():
         base.body = page.encode()
         base.headers = [("Content-Type", "text/html")]
     result = run(DisclosureGoblin().run(ctx))
-    assert titles(result, Status.ISSUE) == set()
+    assert titles(result, *PROBLEMS) == set()
     assert titles(result, Status.MANUAL_CHECK) == set()
 
 
@@ -304,7 +303,7 @@ def test_disclosure_reads_only_4kb():
     respx.get(f"{TARGET}backup.zip").respond(200, content=b"PK\x03\x04" + b"x" * 100000)
     respx.route(host="app.example.com").respond(404)
     result = run(DisclosureGoblin().run(disclosure_ctx()))
-    assert "Backup archive downloadable" in titles(result, Status.ISSUE)
+    assert "Backup archive downloadable" in titles(result, Status.HIGH)
     hit = [f for f in result.findings if f.title == "Backup archive downloadable"][0]
     assert "4096 bytes read" in hit.observed
 
@@ -316,7 +315,7 @@ def test_heapdump_is_head_only():
     )
     respx.route(host="app.example.com").respond(404)
     result = run(DisclosureGoblin().run(disclosure_ctx(tech=["Spring"])))
-    assert "Spring Boot heap dump downloadable" in titles(result, Status.ISSUE)
+    assert "Spring Boot heap dump downloadable" in titles(result, Status.CRITICAL)
     heap = [c for c in respx.calls if c.request.url.path == "/actuator/heapdump"]
     assert [c.request.method for c in heap] == ["HEAD"]
 
@@ -332,7 +331,7 @@ def test_error_pages_and_listings_in_store():
         f"{TARGET}err", status=500, body="Traceback (most recent call last):\n  File x"
     )
     result = run(DisclosureGoblin().run(ctx))
-    assert {"Directory listing enabled", "Python traceback"} <= titles(result, Status.ISSUE)
+    assert {"Directory listing enabled", "Python traceback"} <= titles(result, Status.LOW)
 
 
 @respx.mock
@@ -344,7 +343,7 @@ def test_source_map_confirmed_with_1kb_get():
     ctx = disclosure_ctx()
     ctx.store.source_maps = [f"{TARGET}app.js.map", "https://cdn.example.net/x.map"]
     result = run(DisclosureGoblin().run(ctx))
-    assert "JavaScript source map publicly accessible" in titles(result, Status.ISSUE)
+    assert "JavaScript source map publicly accessible" in titles(result, Status.LOW)
     assert not any(c.request.url.host == "cdn.example.net" for c in respx.calls)
 
 
@@ -393,10 +392,8 @@ def test_api_openapi_and_graphql_introspection():
         200, json={"data": {"__schema": {"queryType": {"name": "Query"}}}}
     )
     result = run(APIGoblin().run(make_ctx([landing, docs, graphql])))
-    assert "API specification reachable without authentication" in titles(
-        result, Status.OBSERVATION
-    )
-    assert "GraphQL introspection enabled" in titles(result, Status.ISSUE)
+    assert "API specification reachable without authentication" in titles(result, Status.LOW)
+    assert "GraphQL introspection enabled" in titles(result, Status.LOW)
     assert [c.request.method for c in respx.calls] == ["GET"]
 
 
@@ -421,7 +418,7 @@ def test_verbose_api_error():
         body='{"error":"x","stackTrace":"at Foo.bar"}',
     )
     result = run(APIGoblin().run(make_ctx([landing, api])))
-    assert "Verbose API error body" in titles(result, Status.ISSUE)
+    assert "Verbose API error body" in titles(result, Status.LOW)
 
 
 # LeakGoblin and secrets
@@ -433,9 +430,9 @@ def test_secret_patterns_and_redaction():
         "password = \"changeme123\"\napi_key: 'realLooking1234567'"
     )
     hits = {h.kind: h for h in find_secrets(text)}
-    assert hits["AWS access key ID"].status == Status.ISSUE
+    assert hits["AWS access key ID"].status == Status.HIGH
     assert hits["Google API key"].status == Status.MANUAL_CHECK
-    assert hits["Stripe publishable key"].status == Status.MANUAL_CHECK
+    assert hits["Stripe publishable key"].status == Status.INFO
     assert hits["Generic secret assignment"].value == "realLooking1234567"
     assert mask(AWS) == "AKIA...(20 chars)"
     assert AWS not in redact_text(text)
@@ -456,9 +453,9 @@ def test_leaks_from_js():
     ctx.store.js = [js]
     result = run(LeakGoblin().run(ctx))
     aws = [f for f in result.findings if f.title == "AWS access key ID in JavaScript"][0]
-    assert aws.status == Status.ISSUE and AWS not in aws.observed and "AKIA..." in aws.observed
+    assert aws.status == Status.HIGH and AWS not in aws.observed and "AKIA..." in aws.observed
     assert AWS not in aws.reproduce[0]
-    observations = titles(result, Status.OBSERVATION)
+    observations = titles(result, Status.INFO)
     assert {
         "Cloud storage references",
         "Internal hostnames or private addresses",

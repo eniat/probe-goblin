@@ -6,7 +6,7 @@ import importlib
 import pkgutil
 from typing import TYPE_CHECKING, ClassVar
 
-from probegoblin.core.models import Finding, ModuleResult, Status
+from probegoblin.core.models import ORDER, Finding, ModuleResult, Status
 
 if TYPE_CHECKING:
     from probegoblin.core.config import Settings
@@ -76,11 +76,8 @@ def discover() -> list[Goblin]:
     return sorted(found, key=lambda g: (stages.get(g.stage, 2), g.order, g.name))
 
 
-ID_ORDER = [Status.ISSUE, Status.MANUAL_CHECK, Status.OBSERVATION, Status.NOT_ASSESSED, Status.OK]
-
-
 def assign_ids(goblin: Goblin, result: ModuleResult) -> None:
     """Number findings with problems first, so IDs read in the order they are shown."""
-    result.findings.sort(key=lambda f: ID_ORDER.index(f.status))
+    result.findings.sort(key=lambda f: ORDER.index(f.status))
     for number, finding in enumerate(result.findings, start=1):
         finding.finding_id = f"{goblin.prefix}-{number:03d}"

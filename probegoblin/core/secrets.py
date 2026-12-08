@@ -28,11 +28,11 @@ def _p(kind: str, pattern: str, status: Status, note: str = "", group: int = 0) 
 
 
 PATTERNS: list[SecretPattern] = [
-    _p("AWS access key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Status.ISSUE),
+    _p("AWS access key ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", Status.HIGH),
     _p(
         "AWS secret access key",
         r"(?i)aws.{0,20}?(?:secret|private).{0,20}?['\"]([0-9a-zA-Z/+]{40})['\"]",
-        Status.ISSUE,
+        Status.CRITICAL,
         group=1,
     ),
     _p(
@@ -42,35 +42,35 @@ PATTERNS: list[SecretPattern] = [
         "Google browser keys (Maps and similar) are public by design; check the key's API "
         "and referrer restrictions.",
     ),
-    _p("Stripe secret key", r"\bsk_live_[0-9a-zA-Z]{24,}\b", Status.ISSUE),
-    _p("Stripe restricted key", r"\brk_live_[0-9a-zA-Z]{24,}\b", Status.ISSUE),
+    _p("Stripe secret key", r"\bsk_live_[0-9a-zA-Z]{24,}\b", Status.CRITICAL),
+    _p("Stripe restricted key", r"\brk_live_[0-9a-zA-Z]{24,}\b", Status.HIGH),
     _p(
         "Stripe publishable key",
         r"\bpk_live_[0-9a-zA-Z]{24,}\b",
-        Status.MANUAL_CHECK,
+        Status.INFO,
         "Publishable keys are meant to be in client code.",
     ),
     _p(
         "Stripe test secret key",
         r"\bsk_test_[0-9a-zA-Z]{24,}\b",
-        Status.MANUAL_CHECK,
+        Status.LOW,
         "Test mode key: no live payments, but it still grants API access to test data.",
     ),
-    _p("Slack token", r"\bxox[abprs]-[0-9A-Za-z-]{10,}\b", Status.ISSUE),
+    _p("Slack token", r"\bxox[abprs]-[0-9A-Za-z-]{10,}\b", Status.HIGH),
     _p(
         "Slack webhook",
         r"https://hooks\.slack\.com/services/T[0-9A-Za-z]+/B[0-9A-Za-z]+/[0-9A-Za-z]+",
-        Status.ISSUE,
+        Status.MEDIUM,
     ),
     _p(
         "GitHub token",
         r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
-        Status.ISSUE,
+        Status.HIGH,
     ),
     _p(
         "Private key",
         r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----",
-        Status.ISSUE,
+        Status.CRITICAL,
     ),
     _p(
         "JWT",

@@ -120,13 +120,21 @@ probegoblin scan https://example.com --request-log requests.log --yes
 
 ## Results
 
-- `ISSUE`: configuration clearly wrong for the check.
-- `MANUAL CHECK`: possible issue that was deliberately not tested. Always has manual steps.
-- `OBSERVATION`: worth knowing, not a problem by itself.
-- `OK`: check passed. Collapsed to a count unless `--verbose`.
-- `NOT ASSESSED`: could not run, with the reason.
-- Every issue and manual check has a reproduce entry that is safe to run as is (GET, HEAD or OPTIONS to the same host, supplied cookies as placeholders), or a local PoC for clickjacking.
-- No severity ratings. testssl's own ratings are shown as testssl reports them.
+- Each finding is raised at a severity, worst first:
+    - `CRITICAL`: directly exploitable, for example a heap dump, private key or live secret key, Heartbleed.
+    - `HIGH`: serious exposure, for example `.git` or `.env`, a login form sent over HTTP, SSLv3.
+    - `MEDIUM`: a real weakness that needs a condition to exploit, for example credentialed CORS, an untrusted certificate, no HTTP to HTTPS redirect.
+    - `LOW`: hardening that matters, for example missing CSP or HSTS, clickjacking, session cookie attributes.
+    - `INFO`: best practice, for example X-Content-Type-Options, Referrer-Policy, non-session cookie attributes.
+- Other statuses:
+    - `MANUAL CHECK`: possible issue that was deliberately not tested. Always has manual steps.
+    - `OBSERVATION`: worth knowing, not a problem by itself (fingerprints, WAF identified, endpoints seen).
+    - `OK`: check passed. Collapsed to a count unless `--verbose`.
+    - `NOT ASSESSED`: could not run, with the reason.
+- Finding IDs are numbered in that order, so the lowest IDs in each module are the worst.
+- Every finding rated LOW or worse, and every manual check, has a reproduce entry that is safe to run as is (GET, HEAD or OPTIONS to the same host, supplied cookies as placeholders), or a local PoC for clickjacking.
+- Some levels depend on what was seen, for example a cookie problem is LOW on the session cookie and INFO on any other. Each finding's "Why it matters" says why when it is not obvious.
+- TLS findings show testssl's own rating next to the level raised here.
 - Secrets found in responses are shown as their first 4 characters only, for example `AKIA...(20 chars)`.
 
 ## Goblins
@@ -152,6 +160,7 @@ Requests are extra Python requests beyond the shared page store.
 - CSP (header or meta, enforced or Report-Only, multiple policies, `unsafe-inline` and its neutralisation by nonces, hashes or `strict-dynamic`, wildcards, `data:`, `blob:`, `object-src`, `base-uri`, known bypass hosts from Google CSP Evaluator).
 - HSTS, X-Content-Type-Options, X-XSS-Protection (`0` or absent recommended), Referrer-Policy.
 - Permissions-Policy and cross-origin headers, for information.
+- Two or more CSP problems on a page are raised as one `Content-Security-Policy weaknesses` finding at the worst level, listing each problem with its level and the policy once. HSTS problems are grouped the same way as `Strict-Transport-Security weaknesses`. A single problem keeps its own title.
 - Landing page and every login, account and password reset page, with differences between them.
 - Requests: none.
 - Limits:
@@ -172,7 +181,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - X-Frame-Options and CSP `frame-ancestors` on every HTML page fetched; meta and Report-Only `frame-ancestors` are ignored, as browsers ignore them.
 - Browser confirmation: each browsed page is loaded in an iframe on a local page and recorded as framed, blocked or broke out.
-- Any frameable page is an issue. The session cookie's SameSite value is noted, because Lax or Strict makes authenticated clickjacking unlikely.
+- Any frameable page is LOW. The session cookie's SameSite value is noted, because Lax or Strict makes authenticated clickjacking unlikely.
 - Gives a PoC HTML snippet to open locally.
 - Requests: none (up to 4 browser loads).
 - Limits:
@@ -198,6 +207,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - Probes the landing page and up to 4 API URLs with `https://probegoblin.invalid`, `null`, a prefix-match origin and a suffix-match origin (including the port when it is not the default).
 - Reflected or `null` origins with credentials, wildcards, missing `Vary: Origin`, status changes.
+- Reflected origins with credentials are MEDIUM, as ProbeGoblin does not see what the response holds. Raise to HIGH by hand if it carries personal, account or other sensitive data, or tokens that act on the user's behalf.
 - Requests: up to 20.
 - Limits:
     - Only paths in the page store are probed.
@@ -279,7 +289,13 @@ Requests are extra Python requests beyond the shared page store.
 
 - `testssl --jsonfile <tmp> <url>` with testssl's default checks (plus `--ip` when pinned). Protocols, ciphers, forward secrecy, certificate, renegotiation, TLS compression and vulnerability checks, grouped, with testssl's own ratings.
 - The TLS table shows each group once, in testssl's order, with plain check names. Ratings and results use testssl's own terminal colours: CRITICAL bold red, HIGH red, MEDIUM yellow, LOW bold yellow, WARN magenta, OK green, INFO plain. Each group name takes the colour of its worst rating.
-- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use`, with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl does not rate these.
+- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use` (INFO), with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl does not rate these.
+- Each finding's "Why it matters" ends with a rating line, for example `Rating: testssl.sh CRITICAL (bold red), raised here as MEDIUM.` ProbeGoblin's levels for TLS:
+    - An untrusted chain is MEDIUM, or LOW when the chain ends at a private CA (testssl's `self signed CA in chain`), as that is expected on internal services.
+    - An expired certificate is MEDIUM; one close to expiry is INFO.
+    - Heartbleed and Winshock are CRITICAL; SSLv2, SSLv3, NULL, anonymous and export ciphers, CCS, Ticketbleed, ROBOT and DROWN are HIGH.
+    - Anything not listed keeps testssl's rating.
+- Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each.
 - Requests: none from ProbeGoblin (testssl makes its own connections).
 - Limits:
     - testssl tests every IP the hostname resolves to, which can take a long time behind a CDN.

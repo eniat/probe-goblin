@@ -46,21 +46,21 @@ def test_detects_stack(monkeypatch):
     assert found["PHP"] == "7.4.33"
     assert found["WordPress"] == "6.4.2"
     assert "MySQL" in found  # implied by WordPress
-    issues = {f.title for f in result.findings if f.status == Status.ISSUE}
+    issues = {f.title for f in result.findings if f.status == Status.LOW}
     assert "Version disclosed in Server header" in issues
     assert "Version disclosed in X-Powered-By header" in issues
 
 
-def test_header_without_version_is_observation(monkeypatch):
+def test_header_without_version_is_info(monkeypatch):
     landing = make_page(
         TARGET, headers=[("Server", "nginx")], body="<html></html>", source="landing"
     )
     result, _ = tech_run([landing], monkeypatch)
     hit = [f for f in result.findings if f.title.startswith("Server header")]
-    assert hit and hit[0].status == Status.OBSERVATION
+    assert hit and hit[0].status == Status.INFO
 
 
-def test_debug_token_is_issue(monkeypatch):
+def test_debug_token_is_medium(monkeypatch):
     landing = make_page(
         TARGET,
         headers=[
@@ -70,7 +70,7 @@ def test_debug_token_is_issue(monkeypatch):
         source="landing",
     )
     result, _ = tech_run([landing], monkeypatch)
-    issues = {f.title for f in result.findings if f.status == Status.ISSUE}
+    issues = {f.title for f in result.findings if f.status == Status.MEDIUM}
     assert {"X-Debug-Token header present", "X-Debug-Token-Link header present"} <= issues
 
 

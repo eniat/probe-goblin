@@ -10,7 +10,7 @@ from rich.table import Table as RichTable
 from rich.text import Text
 
 from probegoblin import TAGLINE, __version__
-from probegoblin.core.models import Finding, ModuleResult, Status, Table, TargetResult
+from probegoblin.core.models import ORDER, Finding, ModuleResult, Status, Table, TargetResult
 from probegoblin.core.preflight import TargetPlan
 from probegoblin.core.registry import Goblin
 from probegoblin.output import art
@@ -32,24 +32,35 @@ GOBLIN_SHADES += ["#4aa82f"] * (len(art.GOBLIN) - len(GOBLIN_SHADES))
 STAFF = "#c8964a"
 
 STATUS_STYLE = {
-    Status.ISSUE: ("ISSUE", "bold white on red3"),
+    Status.CRITICAL: ("CRITICAL", "bold white on dark_red"),
+    Status.HIGH: ("HIGH", "bold white on red3"),
+    Status.MEDIUM: ("MEDIUM", "bold black on dark_orange"),
+    Status.LOW: ("LOW", "bold black on yellow3"),
+    Status.INFO: ("INFO", "bold white on dodger_blue3"),
     Status.MANUAL_CHECK: ("MANUAL CHECK", "bold black on gold1"),
-    Status.OBSERVATION: ("OBSERVATION", "bold white on dodger_blue3"),
+    Status.OBSERVATION: ("OBSERVATION", "bold black on grey70"),
     Status.OK: ("OK", "bold white on green4"),
     Status.NOT_ASSESSED: ("NOT ASSESSED", "bold white on grey42"),
 }
-ORDER = [Status.ISSUE, Status.MANUAL_CHECK, Status.OBSERVATION, Status.NOT_ASSESSED, Status.OK]
 PLURAL = {
-    Status.ISSUE: ("issue", "issues"),
+    Status.CRITICAL: ("critical", "critical"),
+    Status.HIGH: ("high", "high"),
+    Status.MEDIUM: ("medium", "medium"),
+    Status.LOW: ("low", "low"),
+    Status.INFO: ("info", "info"),
     Status.MANUAL_CHECK: ("manual check", "manual checks"),
     Status.OBSERVATION: ("observation", "observations"),
     Status.OK: ("ok", "ok"),
     Status.NOT_ASSESSED: ("not assessed", "not assessed"),
 }
 COUNT_STYLE = {
-    Status.ISSUE: "bold red",
+    Status.CRITICAL: "bold dark_red",
+    Status.HIGH: "bold red3",
+    Status.MEDIUM: "bold dark_orange",
+    Status.LOW: "bold yellow3",
+    Status.INFO: "bold dodger_blue1",
     Status.MANUAL_CHECK: "bold gold1",
-    Status.OBSERVATION: "bold dodger_blue1",
+    Status.OBSERVATION: "bold grey70",
     Status.OK: "bold green",
     Status.NOT_ASSESSED: "grey50",
 }
@@ -369,19 +380,19 @@ class Renderer:
             header_style="bold green3",
             border_style="grey42",
         )
-        for column in ("Target", "Issues", "Manual checks", "Observations", "Not assessed", "Sent"):
-            table.add_column(column)
+        shown = [status for status in ORDER if status != Status.OK]
+        table.add_column("Target")
+        for status in shown:
+            table.add_column(STATUS_STYLE[status][0].title())
+        table.add_column("Sent")
         for result in results:
             if result.skipped_reason:
-                table.add_row(result.target, "-", "-", "-", "-", Text("skipped", "red"))
+                table.add_row(result.target, *("-" for _ in shown), Text("skipped", "red"))
                 continue
             counts = self._counts(result.modules)
             table.add_row(
                 result.target,
-                str(counts.get(Status.ISSUE, 0)),
-                str(counts.get(Status.MANUAL_CHECK, 0)),
-                str(counts.get(Status.OBSERVATION, 0)),
-                str(counts.get(Status.NOT_ASSESSED, 0)),
+                *(str(counts.get(status, 0)) for status in shown),
                 str(result.requests_sent),
             )
         self.console.print()

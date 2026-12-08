@@ -114,6 +114,10 @@ def _private(ip: str) -> bool:
     return address.is_private or address.is_loopback or address.is_link_local
 
 
+# Secret kinds rated MEDIUM or worse are live credentials: remove and rotate.
+LIVE = (Status.CRITICAL, Status.HIGH, Status.MEDIUM)
+
+
 class LeakGoblin(Goblin):
     name = "LeakGoblin"
     flag = "leaks"
@@ -141,7 +145,7 @@ class LeakGoblin(Goblin):
             result.findings.append(
                 self.finding(
                     title=f"{len(endpoints)} endpoints referenced in client code",
-                    status=Status.MANUAL_CHECK,
+                    status=Status.OBSERVATION,
                     affected_url=endpoints[0][1].split(" ")[0],
                     observed="See the table above"
                     + (f" ({more} more not shown)" if more > 0 else ""),
@@ -186,10 +190,8 @@ class LeakGoblin(Goblin):
                 if hit.value in seen:
                     continue
                 seen.add(hit.value)
-                why = {
-                    Status.ISSUE: "A live credential in content any visitor can download.",
-                    Status.MANUAL_CHECK: hit.note,
-                }.get(hit.status, hit.note)
+                live = hit.status in LIVE
+                why = "A live credential in content any visitor can download." if live else hit.note
                 reproduce = [ctx.curl(source.url, "-s") + f" | grep -oP '{grep_for(hit.kind)}'"]
                 if source.kind == "headers":
                     reproduce = [
@@ -204,7 +206,7 @@ class LeakGoblin(Goblin):
                         why_it_matters=why or "Possible credential in client content.",
                         remediation=(
                             "Remove it from client content and rotate it."
-                            if hit.status == Status.ISSUE
+                            if live
                             else "Confirm whether the value is a real credential."
                         ),
                         reproduce=reproduce,
@@ -213,7 +215,7 @@ class LeakGoblin(Goblin):
                                 "Confirm the value in Burp. Do not use the credential unless the "
                                 "engagement allows it.",
                             ]
-                            if hit.status == Status.ISSUE
+                            if live
                             else [
                                 "Check what the value is and whether it grants access to anything.",
                             ]
@@ -271,7 +273,7 @@ class LeakGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Cloud storage references",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=first_url,
                     observed="\n".join(
                         f"{name} (in {url})" for name, (url, _) in list(buckets.items())[:15]
@@ -290,7 +292,7 @@ class LeakGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Internal hostnames or private addresses",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=first_url,
                     observed="\n".join(
                         f"{name} (in {url})" for name, url in list(internal.items())[:15]
@@ -305,7 +307,7 @@ class LeakGoblin(Goblin):
             out.append(
                 self.finding(
                     title="Email addresses",
-                    status=Status.OBSERVATION,
+                    status=Status.INFO,
                     affected_url=first_url,
                     observed="\n".join(
                         f"{email} (in {url})" for email, url in list(emails.items())[:15]

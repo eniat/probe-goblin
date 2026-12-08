@@ -40,10 +40,10 @@ def test_purpose():
 
 def test_insecure_session_cookie():
     result, ctx = scan("PHPSESSID=abcdef123456; Path=/")
-    issues = titles(result, Status.ISSUE)
+    issues = titles(result, Status.LOW)
     assert "Cookie PHPSESSID without Secure" in issues
     assert "Session cookie PHPSESSID without HttpOnly" in issues
-    assert "Cookie PHPSESSID without SameSite" in titles(result, Status.OBSERVATION)
+    assert "Cookie PHPSESSID without SameSite" in titles(result, Status.INFO)
     assert ctx.shared["session_cookies"][0].name == "PHPSESSID"
 
 
@@ -55,35 +55,37 @@ def test_secret_value_redacted():
 
 def test_analytics_cookie_is_not_an_issue():
     result, _ = scan("_ga=GA1.2.123; Max-Age=600")
-    assert titles(result, Status.ISSUE) == set()
-    assert "Cookie _ga without Secure" in titles(result, Status.OBSERVATION)
+    assert titles(result, Status.LOW) == set()
+    assert "Cookie _ga without Secure" in titles(result, Status.INFO)
 
 
 def test_csrf_cookie_readable_by_script_is_fine():
     result, _ = scan("XSRF-TOKEN=abc; Secure; SameSite=Lax")
-    assert titles(result, Status.ISSUE) == set()
+    assert titles(result, Status.LOW) == set() and titles(result, Status.INFO) == set()
 
 
 def test_samesite_none_without_secure():
     result, _ = scan("sid=abc; HttpOnly; SameSite=None")
-    assert "Cookie sid has SameSite=None without Secure" in titles(result, Status.ISSUE)
+    assert "Cookie sid has SameSite=None without Secure" in titles(result, Status.LOW)
+    result, _ = scan("theme=dark; HttpOnly; SameSite=None")
+    assert "Cookie theme has SameSite=None without Secure" in titles(result, Status.INFO)
 
 
 def test_prefix_rules():
     result, _ = scan("__Host-sid=abc; Secure; HttpOnly; Path=/app; SameSite=Lax")
-    assert "Cookie __Host-sid breaks its prefix rules" in titles(result, Status.ISSUE)
+    assert "Cookie __Host-sid breaks its prefix rules" in titles(result, Status.LOW)
     result, _ = scan("__Secure-x=abc; HttpOnly; SameSite=Lax")
-    assert "Cookie __Secure-x breaks its prefix rules" in titles(result, Status.ISSUE)
+    assert "Cookie __Secure-x breaks its prefix rules" in titles(result, Status.INFO)
 
 
 def test_parent_domain_and_persistence():
     result, _ = scan(
         "sessionid=abc; Domain=.example.com; Secure; HttpOnly; SameSite=Lax; Max-Age=2592000"
     )
-    observations = titles(result, Status.OBSERVATION)
-    assert "Cookie sessionid scoped to the parent domain" in observations
-    assert "Session cookie sessionid is persistent" in observations
-    assert titles(result, Status.ISSUE) == set()
+    info = titles(result, Status.INFO)
+    assert "Cookie sessionid scoped to the parent domain" in info
+    assert "Session cookie sessionid is persistent" in info
+    assert titles(result, Status.LOW) == set()
 
 
 def test_duplicate_with_different_attributes():
@@ -91,12 +93,12 @@ def test_duplicate_with_different_attributes():
         f"{TARGET}login", headers=[("Set-Cookie", "sid=zzz; Secure; HttpOnly; SameSite=Lax")]
     )
     result, _ = scan("sid=abc; Secure; HttpOnly; SameSite=Strict", extra_pages=[login])
-    assert "Cookie sid set with different attributes" in titles(result, Status.OBSERVATION)
+    assert "Cookie sid set with different attributes" in titles(result, Status.INFO)
 
 
 def test_http_site_does_not_demand_secure():
     result, _ = scan("PHPSESSID=abc; HttpOnly; SameSite=Lax", url="http://app.example.com/")
-    assert "Cookie PHPSESSID without Secure" not in titles(result, Status.ISSUE)
+    assert "Cookie PHPSESSID without Secure" not in titles(result, Status.LOW)
 
 
 def test_manual_check_always_present_and_no_cookies():

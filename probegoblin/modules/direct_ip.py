@@ -77,7 +77,7 @@ class IPGoblin(Goblin):
             )
             return self.finding(
                 title="Direct IP access possible, serves the same application",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=url,
                 observed=f"Status {page.status}, same content as {ctx.target}",
                 why_it_matters="The application answers without the hostname." + cdn_note,

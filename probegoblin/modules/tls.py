@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from probegoblin.core.context import TargetContext
 from probegoblin.core.external import INSTALL_HINTS, find_tool, run_tool
-from probegoblin.core.models import Finding, ModuleResult, Status, Table
+from probegoblin.core.models import SEVERITIES, Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import STAGE_EXTERNAL, Goblin
 
 PROBLEM = {"CRITICAL", "HIGH", "MEDIUM"}
@@ -172,6 +172,53 @@ TESTSSL_STYLE = {
     "FLAG": "bold cyan",  # \033[1;36m
 }
 RANK = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "WARN", "FLAG", "OK", "INFO"]
+# ProbeGoblin's level for a check testssl rates LOW or worse. Unlisted checks keep testssl's rating.
+LEVELS: dict[str, Status] = {
+    "SSLv2": Status.HIGH,
+    "SSLv3": Status.HIGH,
+    "TLS1": Status.LOW,
+    "TLS1_1": Status.LOW,
+    "cert_trust": Status.MEDIUM,
+    "cert_subjectAltName": Status.LOW,
+    "cert_signatureAlgorithm": Status.MEDIUM,
+    "cert_keySize": Status.MEDIUM,
+    "cert_revocation": Status.INFO,
+    "OCSP_stapling": Status.INFO,
+    "certificate_transparency": Status.INFO,
+    "FS": Status.LOW,
+    "secure_renego": Status.MEDIUM,
+    "secure_client_renego": Status.LOW,
+    "CRIME_TLS": Status.MEDIUM,
+    "cipherlist_NULL": Status.HIGH,
+    "cipherlist_aNULL": Status.HIGH,
+    "cipherlist_EXPORT": Status.HIGH,
+    "cipherlist_LOW": Status.MEDIUM,
+    "cipherlist_3DES_IDEA": Status.MEDIUM,
+    "cipherlist_OBSOLETED": Status.LOW,
+    "heartbleed": Status.CRITICAL,
+    "winshock": Status.CRITICAL,
+    "CCS": Status.HIGH,
+    "ticketbleed": Status.HIGH,
+    "ROBOT": Status.HIGH,
+    "DROWN": Status.HIGH,
+    "POODLE_SSL": Status.MEDIUM,
+    "FREAK": Status.MEDIUM,
+    "RC4": Status.MEDIUM,
+    "opossum": Status.MEDIUM,
+    "LOGJAM": Status.LOW,
+    "LOGJAM-common_primes": Status.LOW,
+    "SWEET32": Status.LOW,
+    "fallback_SCSV": Status.LOW,
+    "BEAST": Status.LOW,
+    "LUCKY13": Status.LOW,
+    "GREASE": Status.INFO,
+}
+TESTSSL_LEVEL = {
+    "CRITICAL": Status.CRITICAL,
+    "HIGH": Status.HIGH,
+    "MEDIUM": Status.MEDIUM,
+    "LOW": Status.LOW,
+}
 
 
 @dataclass
@@ -246,6 +293,32 @@ def wildcard_items(items: list[Item]) -> list[Item]:
     ]
 
 
+def level_of(item: Item) -> tuple[Status, str]:
+    """ProbeGoblin's level for an item testssl rates LOW or worse, and why it differs."""
+    if item.id.startswith("cert_chain_of_trust"):
+        if "self signed CA in chain" in item.finding:
+            return Status.LOW, (
+                "Issued by a private CA that is not publicly trusted, normal for internal "
+                "sites. Raise to MEDIUM if the site is meant for the public."
+            )
+        return Status.MEDIUM, ""
+    if item.id.startswith("cert_expirationStatus"):
+        if "expired" in item.finding.lower():
+            return Status.MEDIUM, "The certificate has expired."
+        return Status.INFO, "Not expired yet, so a reminder rather than a finding."
+    base = item.id.split()[0]  # testssl adds " <hostCert#2>" when a server has several
+    if base.startswith("BEAST_CBC_"):
+        base = "BEAST"
+    level = LEVELS.get(base)
+    return level or TESTSSL_LEVEL.get(item.severity, Status.INFO), ""
+
+
+def rating_line(item: Item, level: Status, reason: str = "") -> str:
+    colour = TESTSSL_STYLE.get(item.severity, "plain")
+    line = f"Rating: testssl.sh {item.severity} ({colour}), raised here as {level.name}."
+    return f"{line} {reason}" if reason else line
+
+
 def summary(items: list[Item]) -> str:
     by_id = {i.id: i for i in items}
     offered = [
@@ -268,10 +341,19 @@ def summary(items: list[Item]) -> str:
         if wildcard_items(items):
             cert += " (wildcard)"
         parts.append(cert)
-    problems = sum(
-        1 for i in items if i.severity in PROBLEM and i.id not in SKIP and group_of(i.id)
-    )
-    parts.append(f"{problems} issue{'s' if problems != 1 else ''}")
+    counts: dict[Status, int] = {}
+    reported = {(i.id, i.finding) for i in items if i.id != "cert_notAfter"}
+    for item in items:
+        if (item.id, item.finding) not in reported or item.id in SKIP or not group_of(item.id):
+            continue
+        reported.discard((item.id, item.finding))
+        if item.severity in TESTSSL_LEVEL:
+            level = level_of(item)[0]
+            counts[level] = counts.get(level, 0) + 1
+    if wildcard_items(items):
+        counts[Status.INFO] = counts.get(Status.INFO, 0) + 1
+    shown = [f"{counts[s]} {s.value}" for s in SEVERITIES if counts.get(s)]
+    parts.append(", ".join(shown) or "nothing rated LOW or worse")
     if "overall_grade" in by_id:
         parts.append(f"testssl grade {by_id['overall_grade'].finding}")
     return " | ".join(parts)
@@ -380,6 +462,8 @@ class TLSGoblin(Goblin):
     def _findings(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
         out: list[Finding] = []
         seen: set[tuple[str, str]] = set()
+        ciphers: list[Item] = []
+        several_ips = len({i.ip for i in items}) > 1
         for item in items:
             if item.id in SKIP:
                 continue
@@ -394,48 +478,76 @@ class TLSGoblin(Goblin):
             if item.id == "cert_notAfter" and any(i.id == "cert_expirationStatus" for i in items):
                 continue  # same problem as cert_expirationStatus, kept in the table only
             seen.add(key)
-            if item.severity in PROBLEM:
-                status = Status.ISSUE
-            elif item.severity == "LOW":
-                status = Status.OBSERVATION
-            elif item.severity == "WARN":
-                status = Status.NOT_ASSESSED
-            elif item.severity == "OK":
-                status = Status.OK
-            else:
-                continue
-            title = TITLES.get(item.id) or f"{name}: {item.id}"
-            if item.id.startswith("cipher-"):
-                title = f"Weaker cipher offered: {_cipher_name(item.finding)}"
             observed = f"testssl {item.severity}: {item.finding}"
-            if item.ip and len({i.ip for i in items}) > 1:
+            if item.ip and several_ips:
                 observed += f" ({item.ip.split('/')[-1]})"
+            if item.severity == "WARN":
+                out.append(
+                    self.finding(
+                        title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                        status=Status.NOT_ASSESSED,
+                        affected_url=ctx.target,
+                        observed=f"Not assessed: {observed}",
+                        why_it_matters="testssl.sh could not complete this check.",
+                    )
+                )
+                continue
+            if item.severity == "OK":
+                out.append(
+                    self.finding(
+                        title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                        status=Status.OK,
+                        affected_url=ctx.target,
+                        observed=observed,
+                        why_it_matters="Check passed.",
+                    )
+                )
+                continue
+            if item.severity not in TESTSSL_LEVEL:
+                continue
+            if item.id.startswith(("cipher-", "cipherlist_")):
+                ciphers.append(item)
+                continue
+            level, reason = level_of(item)
             out.append(
                 self.finding(
-                    title=title,
-                    status=status,
+                    title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                    status=level,
                     affected_url=ctx.target,
-                    observed=(
-                        observed if status != Status.NOT_ASSESSED else f"Not assessed: {observed}"
-                    ),
-                    why_it_matters=(
-                        _why(name, item)
-                        if status in (Status.ISSUE, Status.OBSERVATION)
-                        else (
-                            "Check passed."
-                            if status == Status.OK
-                            else "testssl.sh could not complete this check."
-                        )
-                    ),
-                    reproduce=(
-                        [self.reproduce(ctx, flag)]
-                        if status in (Status.ISSUE, Status.OBSERVATION)
-                        else []
-                    ),
+                    observed=observed,
+                    why_it_matters=f"{_why(name, item)}\n{rating_line(item, level, reason)}",
+                    reproduce=[self.reproduce(ctx, flag)],
                 )
             )
+        if ciphers:
+            out.append(self._ciphers(ctx, ciphers, several_ips))
         out.extend(self._wildcard(ctx, items))
         return out
+
+    def _ciphers(self, ctx: TargetContext, ciphers: list[Item], several_ips: bool) -> Finding:
+        """One finding for the weaker cipher groups and ciphers, at the worst level among them."""
+        levels = [level_of(c)[0] for c in ciphers]
+        lines = []
+        for item, level in zip(ciphers, levels, strict=True):
+            line = f"{level.name} (testssl {item.severity}) {_label(item)}: {_result(item)}"
+            if item.ip and several_ips:
+                line += f" ({item.ip.split('/')[-1]})"
+            lines.append(line)
+        return self.finding(
+            title="Weaker ciphers offered",
+            status=worst(levels),
+            affected_url=ctx.target,
+            observed="\n".join(lines),
+            why_it_matters=_why("Ciphers", ciphers[0])
+            + "\nRating: each cipher keeps testssl.sh's rating, the finding takes the worst.",
+            remediation="Disable CBC and other non-AEAD cipher suites; keep AES-GCM and "
+            "ChaCha20-Poly1305 with ECDHE.",
+            reproduce=[
+                self.reproduce(ctx, flag)
+                for flag, prefix in (("-s", "cipherlist_"), ("-E", "cipher-"))
+                if any(c.id.startswith(prefix) for c in ciphers)
+            ],
+        )
 
     def _wildcard(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
         found = wildcard_items(items)
@@ -455,13 +567,14 @@ class TLSGoblin(Goblin):
         return [
             self.finding(
                 title="Wildcard certificate in use",
-                status=Status.OBSERVATION,
+                status=Status.INFO,
                 affected_url=ctx.target,
                 observed=observed,
                 why_it_matters=(
                     "A wildcard certificate is valid for every host one level under its domain, "
                     "and its private key is usually copied to each server that uses it. A key "
                     "stolen from any of those servers lets an attacker impersonate all of them."
+                    "\nRating: testssl.sh does not rate wildcards, raised here as INFO."
                 ),
                 remediation=(
                     "Use certificates that name specific hosts where practical. Where a wildcard "
@@ -520,7 +633,7 @@ def _why(group: str, item: Item) -> str:
         "Renegotiation": "Insecure renegotiation can allow request injection or denial of "
         "service.",
         "TLS compression": "TLS compression allows the CRIME attack on secrets in requests.",
-        "Vulnerabilities": f"testssl.sh rates the server {item.severity} for {item.id}. "
-        "Version-based and configuration-based checks can be wrong; confirm before reporting.",
+        "Vulnerabilities": "testssl.sh's version-based and configuration-based checks can be "
+        "wrong; confirm before reporting.",
     }
     return reasons.get(group, f"testssl.sh rates this {item.severity}.")

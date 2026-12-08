@@ -81,7 +81,7 @@ class CompressionGoblin(Goblin):
                 result.findings.append(
                     self.finding(
                         title="BREACH conditions may be present",
-                        status=Status.MANUAL_CHECK,
+                        status=Status.INFO,
                         affected_url=url,
                         observed=f"Compressed ({encoding}) response contains a secret token "
                         f"({token})",
