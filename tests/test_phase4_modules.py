@@ -215,6 +215,57 @@ def test_jsgoblin_reads_license_files_and_reports_unscanned_scripts():
     ]
 
 
+def test_dangling_third_party_scripts():
+    from probegoblin.core import dnscheck
+    from tests.conftest import FAKE_DNS
+
+    body = (
+        '<script src="https://cdn.gone-vendor.com/w.js"></script>'
+        '<script src="https://old.example.org/a.js"></script>'
+        '<script src="https://cdn.example.net/ok.js"></script>'
+    )
+    ctx = make_ctx([make_page(TARGET, body=body, source="landing")])
+    ctx.store.third_party_scripts = [
+        (TARGET, "https://cdn.gone-vendor.com/w.js"),
+        (TARGET, "https://old.example.org/a.js"),
+        (TARGET, "https://cdn.example.net/ok.js"),
+    ]
+    FAKE_DNS["cdn.gone-vendor.com"] = dnscheck.Lookup(
+        "cdn.gone-vendor.com", "unregistered", "NXDOMAIN", "gone-vendor.com"
+    )
+    FAKE_DNS["old.example.org"] = dnscheck.Lookup("old.example.org", "missing_host", "NXDOMAIN")
+    result = run(JSGoblin().run(ctx))
+    high = [f for f in result.findings if f.title == "Script loaded from an unregistered domain"]
+    assert len(high) == 1 and high[0].status == Status.HIGH
+    assert "gone-vendor.com is not registered" in high[0].observed
+    assert "whois gone-vendor.com" in high[0].reproduce
+    info = [f for f in result.findings if f.title == "Script host does not resolve"]
+    assert len(info) == 1 and info[0].status == Status.INFO
+
+
+def test_dns_walks_up_to_the_registrable_domain():
+    import dns.resolver
+
+    from probegoblin.core import dnscheck
+
+    class Resolver:
+        lifetime = 0
+        existing = {"com", "example.com"}
+
+        async def resolve(self, name, rdtype, raise_on_no_answer=True):
+            if name in self.existing:
+                return type("A", (), {"rrset": object()})()
+            raise dns.resolver.NXDOMAIN(qnames=[dns.name.from_text(name)], responses={})
+
+    gone = run(dnscheck.lookup("cdn.gone-vendor.com", Resolver()))
+    assert (gone.state, gone.domain) == ("unregistered", "gone-vendor.com")
+    missing = run(dnscheck.lookup("old.example.com", Resolver()))
+    assert missing.state == "missing_host"
+    uk = Resolver()
+    uk.existing = {"uk", "co.uk"}
+    assert run(dnscheck.lookup("x.shop.co.uk", uk)).domain == "shop.co.uk"
+
+
 def test_sri_missing_on_third_party_scripts():
     body = (
         '<script src="https://cdn.example.net/a.js"></script>'

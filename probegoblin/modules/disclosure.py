@@ -15,6 +15,7 @@ import httpx
 from probegoblin.core import datafiles
 from probegoblin.core.context import TargetContext
 from probegoblin.core.findings import merge_across_pages
+from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 from probegoblin.core.secrets import redact_text
@@ -348,23 +349,6 @@ def c_laravel_log(page: Page) -> Check | None:
     return None
 
 
-def c_status_only(page: Page) -> Check | None:
-    if page.status in (200, 401, 403):
-        meaning = {
-            200: "reachable without credentials",
-            401: "present and asks for credentials",
-            403: "present but blocked",
-        }[page.status]
-        return Check(
-            "Tomcat Manager present",
-            Status.MEDIUM if page.status == 200 else Status.INFO,
-            f"The manager application is {meaning}. It can deploy code.",
-            "Remove the manager application or restrict it to admin networks.",
-            f"Status {page.status} (status recorded only)",
-        )
-    return None
-
-
 RULES: dict[str, Callable[[Page], Check | None]] = {
     "git": c_git,
     "env": c_env,
@@ -434,7 +418,6 @@ RULES: dict[str, Callable[[Page], Check | None]] = {
         "Trace output includes request details, headers, cookies and session state.",
         'Disable tracing (<trace enabled="false">).',
     ),
-    "status_only": c_status_only,
 }
 
 GENERIC: dict[str, str] = {
@@ -537,6 +520,52 @@ ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
 ]
 
 
+# Admin and management consoles: (path, product, marker that confirms a 200 is the panel).
+# All raised at MEDIUM. A 401 counts as reachable; 403 and other statuses are not raised.
+ADMIN_PANELS: list[tuple[str, str, str]] = [
+    ("/admin", "Admin area", r"admin|log ?in|sign ?in|dashboard"),
+    ("/administrator/", "Joomla administrator", r"joomla|administrator|log ?in"),
+    ("/admin.php", "Admin script", r"admin|log ?in|sign ?in"),
+    ("/wp-admin/", "WordPress admin", r"wp-login|wordpress"),
+    ("/manager/html", "Tomcat Manager", r"tomcat"),
+    ("/host-manager/html", "Tomcat Host Manager", r"tomcat"),
+    ("/phpmyadmin/", "phpMyAdmin", r"phpmyadmin|pma_"),
+    ("/adminer.php", "Adminer", r"adminer"),
+    ("/jenkins/", "Jenkins", r"jenkins"),
+    ("/console/", "WebLogic console", r"weblogic|oracle"),
+    ("/jmx-console/", "JBoss JMX console", r"jboss|jmx"),
+    ("/admin-console/", "JBoss admin console", r"jboss|wildfly|admin"),
+    ("/system/console", "Apache Felix web console", r"felix|osgi|adobe"),
+    ("/solr/", "Apache Solr admin", r"solr"),
+    ("/app/kibana", "Kibana", r"kibana|elastic"),
+    ("/grafana/login", "Grafana", r"grafana"),
+    ("/umbraco/", "Umbraco back office", r"umbraco"),
+    ("/typo3/", "TYPO3 back end", r"typo3"),
+    ("/sitecore/login", "Sitecore login", r"sitecore"),
+    ("/webadmin/", "Web admin", r"admin|log ?in"),
+]
+
+
+def admin_evidence(ctx: TargetContext, page: Page, marker: str) -> str | None:
+    """Why this response is the panel, or None. A 401 asks for credentials, so the panel is
+    there; a 200 must not be the catch-all page and must show a login form or the product."""
+    if page.status == 401:
+        challenge = page.header("www-authenticate")
+        return "asks for credentials" + (f" ({challenge[:80]})" if challenge else "")
+    if page.status != 200 or page.soft_404 or not page.body:
+        return None
+    landing = ctx.store.landing
+    if landing is not None and page.body_hash == landing.body_hash:
+        return None  # redirected or rewritten to the home page
+    info = parse_html(page.text) if page.is_html else None
+    title = info.title if info else ""
+    if info and any(form.has_password for form in info.forms):
+        return "login form" + (f", title {title!r}" if title else "")
+    if title and re.search(marker, title, re.I):
+        return f"title {title!r}"
+    return None
+
+
 @lru_cache(maxsize=1)
 def path_packs() -> list[dict]:
     text = datafiles.read_text("path_packs.toml")
@@ -564,7 +593,7 @@ class DisclosureGoblin(Goblin):
 
     def estimate_requests(self, settings) -> int:
         packs = max(len(p["paths"]) for p in path_packs()) * 2
-        return len(settings.disclosure_paths) + packs + MAX_SOURCE_MAPS
+        return len(settings.disclosure_paths) + packs + MAX_SOURCE_MAPS + len(ADMIN_PANELS)
 
     def plan(self, ctx: TargetContext) -> list[tuple[str, str, str, str | None]]:
         """(path, method, rule, title) to request."""
@@ -599,6 +628,7 @@ class DisclosureGoblin(Goblin):
             finding = self._assess_path(ctx, url, method, page, rule, dot_baseline)
             if finding:
                 result.findings.append(finding)
+        result.findings.extend(await self._admin_panels(ctx, root))
         result.findings.extend(await self._security_txt(ctx, root))
         result.findings.extend(await self._source_maps(ctx))
         result.findings.extend(merge_across_pages(self._scan_store(ctx)))
@@ -619,11 +649,9 @@ class DisclosureGoblin(Goblin):
             reproduce = [ctx.curl(url, "-s", "-r 0-1023") + " | head -c 400"]
         if page.status is None:
             return None
-        if page.soft_404 and rule != "status_only":
+        if page.soft_404:
             return None
-        if rule == "status_only":
-            check = c_status_only(page)
-        elif rule in RULES and page.status < 400:
+        if rule in RULES and page.status < 400:
             check = RULES[rule](page)
         elif not rule and page.ok:
             check = Check(
@@ -675,6 +703,44 @@ class DisclosureGoblin(Goblin):
                 reproduce=reproduce,
             )
         return None
+
+    async def _admin_panels(self, ctx: TargetContext, root: httpx.URL) -> list[Finding]:
+        out: list[Finding] = []
+        seen: set[str] = set()
+        for path, product, marker in ADMIN_PANELS:
+            url = str(root.join(path))
+            page = await ctx.fetch(url, self.name, max_bytes=READ_BYTES * 4)
+            evidence = admin_evidence(ctx, page, marker)
+            final = page.final_url or url
+            if evidence is None or final in seen:
+                continue
+            seen.add(final)
+            shown = url if final == url else f"{url} -> {final}"
+            out.append(
+                self.finding(
+                    title="Admin interface reachable",
+                    status=Status.MEDIUM,
+                    affected_url=url,
+                    observed=f"{product} at {shown}\nStatus {page.status}: {evidence}",
+                    expected="Not reachable from the tester's network",
+                    why_it_matters=(
+                        f"{product} is reachable from where this test ran. Anyone who gets past "
+                        "its login, by guessing, reused or default credentials or a flaw in the "
+                        "panel itself, gets administrative control."
+                    ),
+                    remediation=(
+                        "Restrict the interface to admin networks or a VPN, or remove it if it "
+                        "is not used."
+                    ),
+                    reproduce=[ctx.curl(url, "-s", "-L", "-o /dev/null", "-D -")],
+                    manual_steps=[
+                        "Confirm with the client whether this interface should be reachable "
+                        "from here.",
+                        "Test default or weak credentials only if the engagement allows it.",
+                    ],
+                )
+            )
+        return out
 
     async def _security_txt(self, ctx: TargetContext, root: httpx.URL) -> list[Finding]:
         found: Page | None = None

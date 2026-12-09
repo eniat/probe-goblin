@@ -3,12 +3,14 @@ latest version, end-of-life status and known vulnerabilities."""
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 
 import httpx
 
-from probegoblin.core import jsruntime
+from probegoblin.core import dnscheck, jsruntime
 from probegoblin.core.context import TargetContext
+from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
@@ -16,6 +18,15 @@ from probegoblin.intelligence.cache import IntelClient
 from probegoblin.modules import _retire
 
 MAX_CVES_SHOWN = 8
+MAX_DNS_HOSTS = 40
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -120,6 +131,7 @@ class JSGoblin(Goblin):
         for note in intel.notes:
             result.findings.append(self.not_assessed(ctx.target, "Vulnerability lookups", note))
         result.findings.extend(self._sri(ctx))
+        result.findings.extend(await self._dangling(ctx))
         result.findings.extend(self._coverage(ctx))
         if not libs and not result.findings:
             result.not_assessed_reason = "no JavaScript libraries identified"
@@ -374,6 +386,86 @@ class JSGoblin(Goblin):
                     why_it_matters="Check passed.",
                 )
             )
+        return out
+
+    async def _dangling(self, ctx: TargetContext) -> list[Finding]:
+        """Third-party script hosts that no longer resolve. DNS only."""
+        pages: dict[str, tuple[str, str]] = {}  # host -> (script URL, page)
+        refs = list(ctx.store.third_party_scripts)
+        for page in getattr(ctx.browser, "pages", None) or []:
+            if page.dom:
+                base = page.final_url or page.url
+                refs += [(base, s.src) for s in parse_html(page.dom).scripts]
+        for page_url, src in refs:
+            try:
+                url = httpx.URL(page_url).join(src)
+            except (httpx.InvalidURL, ValueError):
+                continue
+            if url.scheme not in ("http", "https") or not url.host:
+                continue
+            if url.host.lower() == ctx.host.lower() or _is_ip(url.host):
+                continue
+            pages.setdefault(url.host.lower(), (str(url), page_url))
+        if not pages:
+            return []
+        hosts = list(pages)[:MAX_DNS_HOSTS]
+        title = "DNS for third-party script hosts"
+        try:
+            found = await dnscheck.lookup_all(hosts)
+        except Exception as exc:  # no resolver configured, or one that cannot be trusted
+            return [self.not_assessed(ctx.target, title, str(exc) or type(exc).__name__)]
+        out: list[Finding] = []
+        failed = [
+            f"{h} ({found[h].detail or 'lookup failed'})"
+            for h in hosts
+            if found[h].state == "error"
+        ]
+        if failed:
+            out.append(self.not_assessed(ctx.target, title, ", ".join(failed[:5])))
+        for host in hosts:
+            item = found[host]
+            script, page_url = pages[host]
+            reproduce = [f"dig +short {host}", f"dig {host} | grep status"]
+            if item.state == "unregistered":
+                out.append(
+                    self.finding(
+                        title="Script loaded from an unregistered domain",
+                        status=Status.HIGH,
+                        affected_url=page_url,
+                        observed=f"{script}\n{host}: {item.detail}; {item.domain} is not "
+                        "registered",
+                        why_it_matters=(
+                            f"Anyone who registers {item.domain} can serve script that runs on "
+                            "this site with full access to the page, its users' sessions and "
+                            "anything they type."
+                        ),
+                        remediation=(
+                            "Remove the script tag, or host the file yourself. If the domain is "
+                            "yours, renew it."
+                        ),
+                        reproduce=reproduce + [f"whois {item.domain}"],
+                        manual_steps=[
+                            f"Confirm with whois or a registrar search that {item.domain} can be "
+                            "registered. Do not register it without the client's agreement."
+                        ],
+                    )
+                )
+            elif item.state == "missing_host":
+                out.append(
+                    self.finding(
+                        title="Script host does not resolve",
+                        status=Status.INFO,
+                        affected_url=page_url,
+                        observed=f"{script}\n{host}: {item.detail}",
+                        why_it_matters=(
+                            "The script cannot load, so the page may be missing functionality. "
+                            "If the name is a CNAME to a deleted cloud resource, it may be "
+                            "possible to claim it."
+                        ),
+                        remediation="Remove the script tag or fix the DNS record.",
+                        reproduce=reproduce,
+                    )
+                )
         return out
 
     def _coverage(self, ctx: TargetContext) -> list[Finding]:

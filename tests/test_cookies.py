@@ -118,3 +118,35 @@ def test_cookies_on_redirect_hops_are_seen():
     ctx = make_ctx([page])
     result = run(CookieGoblin().run(ctx))
     assert any(row[0] == "JSESSIONID" for row in result.tables[0].rows)
+
+
+def test_remember_me_on_login_form_is_low():
+    login = make_page(
+        f"{TARGET}login",
+        body=(
+            "<form method=post><input name=user><input type=password name=pass>"
+            '<input type=checkbox name="remember" id="rm"><label for="rm">Keep me signed in'
+            "</label></form>"
+        ),
+    )
+    result, _ = scan("sid=abcdef123456; Secure; HttpOnly; SameSite=Lax", extra_pages=[login])
+    hit = [f for f in result.findings if f.title == "Remember me option on login form"]
+    assert hit and hit[0].status == Status.LOW and hit[0].affected_url == f"{TARGET}login"
+    assert hit[0].observed == (
+        "Checkbox remember rm labelled 'Keep me signed in' on a form with a password field"
+    )
+
+
+def test_remember_me_needs_a_password_form():
+    newsletter = make_page(
+        f"{TARGET}news",
+        body="<form><input name=email><input type=checkbox name=remember_me>Remember me</form>",
+    )
+    result, _ = scan("sid=abcdef123456; Secure; HttpOnly", extra_pages=[newsletter])
+    assert "Remember me option on login form" not in titles(result, Status.LOW)
+
+
+def test_logout_invalidation_is_a_manual_step():
+    result, _ = scan("sid=abcdef123456; Secure; HttpOnly")
+    manual = [f for f in result.findings if f.status == Status.MANUAL_CHECK][0]
+    assert any("not invalidated on logout" in step for step in manual.manual_steps)

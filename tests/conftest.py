@@ -99,3 +99,19 @@ def isolated_environment(monkeypatch, tmp_path_factory):
     base = tmp_path_factory.mktemp("xdg")
     monkeypatch.setenv("XDG_CACHE_HOME", str(base / "cache"))
     monkeypatch.setenv("XDG_DATA_HOME", str(base / "data"))
+
+
+@pytest.fixture(autouse=True)
+def no_real_dns(monkeypatch):
+    """Third-party script hosts resolve unless a test sets FAKE_DNS[host]."""
+    from probegoblin.core import dnscheck
+
+    FAKE_DNS.clear()
+
+    async def fake(hosts):
+        return {h: FAKE_DNS.get(h, dnscheck.Lookup(h, "ok")) for h in hosts}
+
+    monkeypatch.setattr(dnscheck, "lookup_all", fake)
+
+
+FAKE_DNS: dict = {}

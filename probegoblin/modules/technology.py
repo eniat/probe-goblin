@@ -379,6 +379,8 @@ class TechnologyGoblin(Goblin):
                 "-U",
                 ctx.settings.user_agent,
             ]
+            if ctx.settings.proxy:  # whatweb takes host:port, no scheme
+                argv += ["--proxy", ctx.settings.proxy.split("://", 1)[-1]]
             if ctx.settings.cookie:
                 argv += ["-c", ctx.settings.cookie]
             for name, value in {**ctx.settings.extra_headers, **ctx.settings.headers}.items():

@@ -365,3 +365,109 @@ def test_grouped_table_shows_group_once_with_styles_and_masking():
     assert "caption here" in text
     assert text.count("├") == 1  # one line between the two groups
     assert "38;5;196m<masked>" in console.export_text(styles=True)  # red1
+
+
+@respx.mock
+def test_json_and_html_exports(tmp_path, monkeypatch):
+    import json
+
+    respx.route().respond(200, html="<title>x</title>")
+    monkeypatch.setattr(cli, "discover", lambda: [QuickGoblin()])
+    out_json, out_html = tmp_path / "r.json", tmp_path / "r.html"
+    result = runner.invoke(
+        cli.app,
+        ["scan", LOCAL, "--yes", "--rate", "1000", "--cookie", "s=TopSecretCookie1"]
+        + ["--json", str(out_json), "--html", str(out_html)],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(out_json.read_text())
+    assert data["tool"] == "ProbeGoblin" and data["schema"] == 1
+    [target] = data["targets"]
+    assert target["target"] == LOCAL and target["counts"] == {"observation": 1}
+    finding = target["modules"][0]["findings"][0]
+    assert finding["title"] == "Quick" and finding["status"] == "observation"
+    assert finding["finding_id"] == "QCK-001"
+    page = out_html.read_text()
+    assert page.startswith("<!DOCTYPE html>") and "QCK-001" in page and "Quick" in page
+    assert 'data-status="observation"' in page
+    head = page.split("<body>")[0]
+    assert "<script src" not in page and "<link" not in head and "@import" not in head
+    assert "TopSecretCookie1" not in out_json.read_text() + page
+
+
+def test_export_masks_and_keeps_table_colours():
+    from probegoblin.core.models import Table, TargetResult
+    from probegoblin.output import export
+
+    module = ModuleResult(
+        module="TLSGoblin",
+        tables=[
+            Table(
+                title="TLS",
+                columns=["Group", "Check"],
+                rows=[["Certificate", "secret-1234"], ["", "x"]],
+                styles=[["bold red", ""], ["", "green"]],
+                grouped=True,
+            )
+        ],
+    )
+    result = TargetResult(target="https://a/", host="a", modules=[module])
+    page = export.to_html([result], Settings(), lambda v: (v or "").replace("secret-1234", "<m>"))
+    assert "secret-1234" not in page and "&lt;m&gt;" in page
+    assert '<td style="color:#ff6b6b;font-weight:700">Certificate</td>' in page
+    assert '<tr class="group">' not in page  # one group, no divider
+    assert export.css_for("bold white on dark_red") == (
+        "color:#ffffff;background:#870000;font-weight:700"
+    )
+
+
+@respx.mock
+def test_engine_reports_progress_steps():
+    respx.route().respond(200, html="<title>x</title>")
+    plans = [run(plan_target(LOCAL)), run(plan_target(LOCAL))]
+    steps = []
+    run(Engine(fast_settings(), [QuickGoblin()], progress=steps.append).scan(plans))
+    labels = [(s.target, s.label, s.done, s.total) for s in steps]
+    assert labels[:3] == [
+        (0, "building page store", 0, 2),
+        (0, "QuickGoblin", 1, 2),
+        (0, "done", 2, 2),
+    ]
+    assert labels[-1] == (1, "done", 2, 2) and all(s.targets == 2 for s in steps)
+
+
+def test_login_option_paths_and_urls():
+    settings = Settings(
+        login=["/portal/signin", "https://a.example.com/sso", "https://b.example.com/x"]
+    )
+    assert settings.login_urls("https://a.example.com/app/") == [
+        "https://a.example.com/portal/signin",
+        "https://a.example.com/sso",
+    ]
+    bad = runner.invoke(cli.app, ["scan", LOCAL, "--login", "portal", "--yes"])
+    assert bad.exit_code == 2 and "--login must be a path" in bad.output
+
+
+def test_proxy_option_checks():
+    both = runner.invoke(cli.app, ["scan", LOCAL, "--proxy", "127.0.0.1:8080", "--ip", "127.0.0.1"])
+    assert both.exit_code == 2 and "cannot be used with --ip" in both.output
+    assert cli.check_proxy("127.0.0.1:8080") == "http://127.0.0.1:8080"
+    bad = runner.invoke(cli.app, ["scan", LOCAL, "--proxy", "http://127.0.0.1", "--yes"])
+    assert bad.exit_code == 2 and "--proxy must look like" in bad.output
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        free = sock.getsockname()[1]
+    assert "nothing is listening" in cli.proxy_problem(f"http://127.0.0.1:{free}")
+
+
+def test_proxy_is_used_for_python_requests():
+    from probegoblin.core.http_client import SafeClient, Scope
+
+    settings = fast_settings(proxy="http://127.0.0.1:8080")
+    client = SafeClient(settings, Scope.from_url(LOCAL))
+    transport = client._client._transport
+    assert type(transport).__name__ == "AsyncHTTPTransport"
+    assert transport._pool._proxy_url.port == 8080
+    run(client.aclose())

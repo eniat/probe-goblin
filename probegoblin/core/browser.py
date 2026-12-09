@@ -208,7 +208,10 @@ class BrowserStage:
         if self.settings.pinned_ip:
             args.append(f"--host-resolver-rules=MAP {self.host} {self.settings.pinned_ip}")
         async with async_playwright() as p:
-            browser = await p.chromium.launch(executable_path=chromium_path(), args=args)
+            proxy = {"server": self.settings.proxy} if self.settings.proxy else None
+            browser = await p.chromium.launch(
+                executable_path=chromium_path(), args=args, proxy=proxy
+            )
             try:
                 probe = await browser.new_page()
                 user_agent = await probe.evaluate("navigator.userAgent")

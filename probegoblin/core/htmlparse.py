@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
+FORM_TEXT_LIMIT = 4000
 SOURCE_MAP_RE = re.compile(r"[#@]\s*sourceMappingURL\s*=\s*([^\s'\"*]+)")
 
 
@@ -22,6 +23,8 @@ class Form:
     action: str | None
     method: str
     inputs: list[tuple[str, str]] = field(default_factory=list)  # (type, name)
+    checkboxes: list[str] = field(default_factory=list)  # "name id" of each checkbox
+    text: str = ""  # visible text inside the form, labels included (capped)
 
     @property
     def has_password(self) -> bool:
@@ -138,6 +141,8 @@ class _Parser(HTMLParser):
         elif tag in ("input", "textarea", "select", "button") and self._form is not None:
             kind = a.get("type", "text" if tag == "input" else tag).lower()
             self._form.inputs.append((kind, a.get("name", "")))
+            if kind == "checkbox":
+                self._form.checkboxes.append(f"{a.get('name', '')} {a.get('id', '')}".strip())
         elif tag in ("a", "iframe", "img", "area") and (a.get("href") or a.get("src")):
             info.urls.append(a.get("href") or a.get("src"))
 
@@ -157,6 +162,8 @@ class _Parser(HTMLParser):
             self.info.title = " ".join(data.split())
         if self._in_script:
             self._script_buf.append(data)
+        elif self._form is not None and len(self._form.text) < FORM_TEXT_LIMIT:
+            self._form.text += " " + " ".join(data.split())
 
 
 def parse_html(text: str) -> HtmlInfo:

@@ -9,11 +9,36 @@ import httpx
 
 from probegoblin.core import cookies as cookielib
 from probegoblin.core.context import TargetContext
+from probegoblin.core.htmlparse import Form, HtmlInfo, parse_html
 from probegoblin.core.models import Finding, ModuleResult, Status, Table
 from probegoblin.core.registry import Goblin
 
 MDN = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"
 SENSITIVE = (cookielib.SESSION, cookielib.CSRF, cookielib.UNKNOWN)
+REMEMBER_NAME = re.compile(r"remember|persist|keep.?(me|logged|signed)|stay.?(logged|signed)", re.I)
+REMEMBER_TEXT = re.compile(
+    r"remember me|keep me (signed|logged) in|stay (signed|logged) in|"
+    r"remember (this|my) (device|computer|browser)",
+    re.I,
+)
+
+
+def remember_option(form: Form) -> str | None:
+    """What shows the form offers to keep the user signed in, or None."""
+    if not form.checkboxes:
+        return None
+    named = [c for c in form.checkboxes if REMEMBER_NAME.search(c)]
+    label = REMEMBER_TEXT.search(form.text)
+    if not named and not label:
+        return None
+    parts = []
+    if named:
+        parts.append(f"Checkbox {named[0]}")
+    else:
+        parts.append(f"Checkbox {form.checkboxes[0] or '(no name)'}")
+    if label:
+        parts.append(f"labelled {label.group(0)!r}")
+    return " ".join(parts) + " on a form with a password field"
 
 
 @dataclass
@@ -96,11 +121,16 @@ class CookieGoblin(Goblin):
                     "and the next few responses.",
                     "Check the session cookie is replaced at login (no session fixation).",
                     "Check Secure, HttpOnly and SameSite on the post-login session cookie.",
+                    "Log out, then replay a request with the old session cookie in Repeater. "
+                    "It must be rejected; if it still works, the session is not invalidated "
+                    "on logout.",
                 ],
             )
         )
+        result.findings.extend(self._remember_me(ctx))
         if not seen:
-            result.not_assessed_reason = "no cookies returned"
+            if not result.findings[1:]:
+                result.not_assessed_reason = "no cookies returned"
             return result
         sessions = []
         rows = []
@@ -142,6 +172,56 @@ class CookieGoblin(Goblin):
         )
         ctx.shared["session_cookies"] = sessions
         return result
+
+    def _remember_me(self, ctx: TargetContext) -> list[Finding]:
+        """Login forms offering to keep the user signed in, from fetched HTML and, for pages
+        built by script, from the browser's DOM."""
+        forms: list[tuple[str, HtmlInfo]] = []
+        for page in ctx.store.all_pages():
+            info = ctx.store.info(page)
+            if info is not None and page.ok:
+                forms.append((page.final_url or page.url, info))
+        for page in getattr(ctx.browser, "pages", None) or []:
+            if page.dom:
+                forms.append((page.final_url or page.url, parse_html(page.dom)))
+        out: list[Finding] = []
+        seen: set[str] = set()
+        for url, info in forms:
+            for form in info.forms:
+                if not form.has_password:
+                    continue
+                hit = remember_option(form)
+                if hit is None or url in seen:
+                    continue
+                seen.add(url)
+                out.append(
+                    self.finding(
+                        title="Remember me option on login form",
+                        status=Status.LOW,
+                        affected_url=url,
+                        observed=hit,
+                        why_it_matters=(
+                            "Remember me keeps the user signed in with a long-lived token, often "
+                            "for weeks. Anyone with the device or a copy of the token stays "
+                            "logged in, which matters most on shared or public computers."
+                        ),
+                        remediation=(
+                            "Remove the option if it is not needed. Otherwise give the token a "
+                            "short lifetime, rotate it on each use and invalidate it on logout "
+                            "and password change."
+                        ),
+                        reproduce=[
+                            ctx.curl(url, "-s")
+                            + " | grep -ioE '.{0,80}(remember|keep me|stay (signed|logged)).{0,80}'"
+                        ],
+                        manual_steps=[
+                            "Log in with the option ticked and note the lifetime of the cookie or "
+                            "token it sets.",
+                            "Log out and check the remember-me token no longer logs you in.",
+                        ],
+                    )
+                )
+        return out
 
     def _make(
         self,

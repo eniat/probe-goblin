@@ -184,3 +184,13 @@ def test_tagging():
     assert tags(f"{TARGET}v3/api-docs", ctype="application/json") == {"api_docs"}
     assert tags(f"{TARGET}app.js", ctype="application/javascript") == {"static"}
     assert tags(f"{TARGET}about", "<title>About us</title>") == {"other"}
+
+
+@respx.mock
+def test_login_option_pages_are_login_pages():
+    respx.get(TARGET).respond(200, html="<title>Home</title>")
+    portal = respx.get(f"{TARGET}portal/enter").respond(200, html="<title>Welcome</title>")
+    respx.route(host="app.example.com").respond(404, html="<title>Not found</title>")
+    store = discover(fast_settings(login=["/portal/enter"]))
+    assert portal.called
+    assert store.pages[f"{TARGET}portal/enter"].tags == {"login"}

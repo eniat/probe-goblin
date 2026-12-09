@@ -160,7 +160,10 @@ class WAFGoblin(Goblin):
         with tempfile.TemporaryDirectory(prefix="probegoblin-") as tmp:
             out = Path(tmp) / "wafw00f.json"
             try:
-                run = await run_tool([path, ctx.target, "-o", str(out)], limit)
+                argv = [path, ctx.target, "-o", str(out)]
+                if ctx.settings.proxy:
+                    argv.append(f"--proxy={ctx.settings.proxy}")
+                run = await run_tool(argv, limit)
             except OSError as exc:
                 return None, f"wafw00f failed to start: {exc}"
             if run.timed_out:

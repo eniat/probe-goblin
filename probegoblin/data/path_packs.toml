@@ -68,11 +68,3 @@ paths = [
     { path = "/elmah.axd", check = "elmah", title = "ELMAH error log exposed" },
     { path = "/trace.axd", check = "trace_axd", title = "ASP.NET trace viewer exposed" },
 ]
-
-[[pack]]
-name = "Tomcat"
-tech = ["Apache Tomcat"]
-markers = ["Apache Tomcat"]
-paths = [
-    { path = "/manager/html", check = "status_only", title = "Tomcat Manager present" },
-]

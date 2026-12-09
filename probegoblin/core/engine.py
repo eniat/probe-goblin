@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import IO, Any
 
 from probegoblin.core import browser as browser_stage
@@ -21,7 +22,20 @@ from probegoblin.core.models import ModuleResult, TargetResult
 from probegoblin.core.preflight import TargetPlan
 from probegoblin.core.registry import Goblin, assign_ids
 
-ProgressFn = Callable[[str], None]
+
+@dataclass
+class Step:
+    """Where the scan is: target n of targets, step done of total within it."""
+
+    target: int
+    targets: int
+    host: str
+    label: str
+    done: int
+    total: int
+
+
+ProgressFn = Callable[[Step], None]
 BlockedFn = Callable[[str], Awaitable[str]]
 
 
@@ -29,7 +43,9 @@ def browser_urls(store: PageStore) -> list[str]:
     """Landing page plus up to three login, account or password reset pages that returned 200."""
     landing = store.landing
     urls = [landing.final_url or landing.url]
-    for page in store.tagged("login", "account", "password_reset"):
+    pages = store.tagged("login", "account", "password_reset")
+    pages.sort(key=lambda p: p.source != "login_option")  # --login pages first
+    for page in pages:
         url = page.final_url or page.url
         if page.status == 200 and url not in urls:
             urls.append(url)
@@ -51,7 +67,11 @@ class Engine:
     ) -> None:
         self.settings = settings
         self.goblins = goblins
-        self.progress = progress or (lambda _label: None)
+        self.progress = progress or (lambda _step: None)
+        self._target = 0
+        self._targets = 1
+        self._done = 0
+        self._total = 1
         self.on_blocked = on_blocked
         self.request_log = request_log
         self.interrupted = False
@@ -79,9 +99,16 @@ class Engine:
 
     async def scan(self, plans: list[TargetPlan]) -> list[TargetResult]:
         results = []
-        for plan in plans:
+        self._targets = len(plans)
+        for index, plan in enumerate(plans):
+            self._target = index
             results.append(await self.scan_target(plan))
         return results
+
+    def _report(self, host: str, label: str, advance: bool = True) -> None:
+        self.progress(Step(self._target, self._targets, host, label, self._done, self._total))
+        if advance:
+            self._done += 1
 
     async def scan_target(self, plan: TargetPlan) -> TargetResult:
         result = TargetResult(
@@ -95,6 +122,10 @@ class Engine:
             result.skipped_reason = plan.error
             return result
         started = time.monotonic()
+        self._done = 0
+        self._total = (
+            1 + len(self.goblins) + (1 if any(g.uses_browser for g in self.goblins) else 0)
+        )
         scope = Scope.from_url(plan.url, plan.ips)
         client = SafeClient(
             self.settings, scope, request_log=self.request_log, on_blocked=self.on_blocked
@@ -113,7 +144,7 @@ class Engine:
         )
         try:
             try:
-                self.progress(f"{plan.host}: building page store")
+                self._report(plan.host, "building page store")
                 ctx.store = await self._step(Discovery(client, self.settings, plan.url).run())
             except ScanInterruptedError:
                 result.interrupted = True
@@ -126,6 +157,8 @@ class Engine:
                 result.modules.append(module_result)
         finally:
             await client.aclose()
+        self._done = self._total
+        self._report(plan.host, "done", advance=False)
         result.requests_sent = client.sent
         result.blocked = client.blocked_responses
         result.skipped_urls = list(ctx.store.skipped)
@@ -140,6 +173,7 @@ class Engine:
         names = {g.name for g in self.goblins}
         if not any(g.uses_browser for g in self.goblins):
             return
+        self._report(ctx.host, "browser stage")
         landing = ctx.store.landing
         if landing is None or landing.status is None:
             ctx.browser_reason = "landing page could not be retrieved"
@@ -160,7 +194,6 @@ class Engine:
             dom_queries=queries,
             frame_test="ClickjackGoblin" in names,
         )
-        self.progress(f"{ctx.host}: browser stage")
         try:
             ctx.browser = await self._step(stage.run(browser_urls(ctx.store)))
             result.pages_browsed = ctx.browser.loads
@@ -175,6 +208,7 @@ class Engine:
         self, goblin: Goblin, ctx: TargetContext, result: TargetResult
     ) -> ModuleResult:
         empty = ModuleResult(module=goblin.name)
+        self._report(ctx.host, goblin.name)
         if self.interrupted or result.interrupted:
             result.interrupted = True
             empty.not_assessed_reason = "interrupted"
@@ -188,7 +222,6 @@ class Engine:
             why = landing.error if landing and landing.error else "no response"
             empty.not_assessed_reason = f"landing page could not be retrieved ({why})"
             return empty
-        self.progress(f"{ctx.host}: {goblin.name}")
         started = time.monotonic()
         try:
             module_result = await self._step(goblin.run(ctx))

@@ -8,22 +8,28 @@ import re
 import signal
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 import typer
 from rich.console import Console
+from rich.progress import BarColumn, Progress, ProgressColumn, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
+from rich.text import Text
 
 from probegoblin import TAGLINE, __version__
 from probegoblin.core import browser
 from probegoblin.core.config import Settings, load_settings
 from probegoblin.core.discovery import estimate_requests
-from probegoblin.core.engine import Engine
+from probegoblin.core.engine import Engine, Step
 from probegoblin.core.external import INSTALL_HINTS, find_tool, tool_version
 from probegoblin.core.preflight import plan_target, read_targets_file, validate_ip
 from probegoblin.core.registry import Goblin, discover
+from probegoblin.output import export
 from probegoblin.output.terminal import Renderer
 
 app = typer.Typer(
@@ -127,6 +133,14 @@ def scan(
     concurrency: int | None = typer.Option(None, "--concurrency", help="Parallel requests."),
     max_requests: int | None = typer.Option(None, "--max-requests", help="Request cap."),
     save: Path | None = typer.Option(None, "--save", help="Also write the output as text."),
+    json_out: Path | None = typer.Option(None, "--json", help="Also write findings as JSON."),
+    html_out: Path | None = typer.Option(None, "--html", help="Also write an HTML report."),
+    login: list[str] = typer.Option(
+        None, "--login", help="Login page path or URL, if not a usual one. Repeatable."
+    ),
+    proxy: str | None = typer.Option(
+        None, "--proxy", help="Send traffic through this proxy, e.g. http://127.0.0.1:8080"
+    ),
     request_log: Path | None = typer.Option(None, "--request-log", help="Log each request."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip prompts."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="List passed checks too."),
@@ -159,11 +173,22 @@ def scan(
     except (FileNotFoundError, ValueError) as exc:
         fail(str(exc))
     apply_options(settings, ip, cookie, header, rate, concurrency, max_requests, yes, verbose)
+    settings.login = [check_login(value) for value in login or []]
+    if proxy:
+        if ip:
+            fail(
+                "--proxy cannot be used with --ip: the proxy resolves the hostname itself. "
+                "Set a hostname resolution override in the proxy (Burp: Settings > Network > "
+                "Connections > Hostname resolution overrides) instead."
+            )
+        settings.proxy = check_proxy(proxy)
 
     goblins, user_skipped = select_goblins(discover(), flags, skip)
     console = Console(record=True, no_color=no_color, highlight=False)
     renderer = Renderer(console, verbose=verbose, secrets=settings.secret_values())
     save_path = choose_save_path(save, yes) if save else None
+    json_path = choose_save_path(json_out, yes) if json_out else None
+    html_path = choose_save_path(html_out, yes) if html_out else None
 
     renderer.banner()
     plans = asyncio.run(_plan(raw_targets, settings.pinned_ip))
@@ -187,7 +212,12 @@ def scan(
         settings.max_requests,
         loads,
         browser_note,
+        extras=run_extras(settings),
     )
+    if settings.proxy:
+        problem = proxy_problem(settings.proxy)
+        if problem:
+            fail(f"--proxy {settings.proxy}: {problem}")
     if all(p.error for p in plans):
         fail("no target can be scanned", code=1)
     if not yes and not Confirm.ask("Proceed?", default=False, console=console):
@@ -196,7 +226,7 @@ def scan(
 
     log = request_log.open("a", encoding="utf-8") if request_log else None
     try:
-        results, interrupted = run_engine(settings, goblins, plans, log)
+        results, interrupted = run_engine(settings, goblins, plans, log, renderer)
     finally:
         if log:
             log.close()
@@ -207,6 +237,12 @@ def scan(
     if save_path:
         save_path.write_text(console.export_text(clear=False), encoding="utf-8")
         err.print(f"Saved to {save_path}")
+    if json_path:
+        json_path.write_text(export.to_json(results, settings, renderer.mask), encoding="utf-8")
+        err.print(f"JSON saved to {json_path}")
+    if html_path:
+        html_path.write_text(export.to_html(results, settings, renderer.mask), encoding="utf-8")
+        err.print(f"HTML report saved to {html_path}")
     if interrupted:
         raise typer.Exit(130)
 
@@ -245,19 +281,163 @@ def apply_options(
     settings.verbose = verbose
 
 
+def check_login(value: str) -> str:
+    value = value.strip()
+    if value.startswith("/"):
+        return value
+    if re.match(r"^https?://[^/\s]+", value, re.I):
+        return value
+    fail(f"--login must be a path starting with / or a full http(s) URL, got {value!r}")
+    return value
+
+
+def check_proxy(value: str) -> str:
+    value = value.strip()
+    if "://" not in value:
+        value = "http://" + value
+    match = re.match(r"^(https?)://([^/:\s]+|\[[0-9a-fA-F:]+\]):(\d{1,5})/?$", value)
+    if not match:
+        fail(f"--proxy must look like http://127.0.0.1:8080, got {value!r}")
+    return value.rstrip("/")
+
+
+def proxy_problem(proxy: str) -> str | None:
+    """None when something accepts connections on the proxy's port. Nothing is sent to the
+    target here, so Aborted. Nothing was sent. stays true."""
+    import socket
+
+    url = httpx.URL(proxy)
+    try:
+        with socket.create_connection((url.host, url.port), timeout=3):
+            return None
+    except OSError as exc:
+        return f"nothing is listening there ({exc.strerror or exc})"
+
+
+def run_extras(settings: Settings) -> list[tuple[str, str]]:
+    extras = []
+    if settings.login:
+        extras.append(("Login pages", ", ".join(settings.login)))
+    if settings.proxy:
+        extras.append(
+            (
+                "Proxy",
+                f"{settings.proxy} for Python requests, the browser, wafw00f and whatweb "
+                "(not testssl or lookups). Turn interception off.",
+            )
+        )
+    return extras
+
+
 async def _plan(raw_targets: list[str], pinned_ip: str | None):
     return list(await asyncio.gather(*(plan_target(t, pinned_ip) for t in raw_targets)))
 
 
-def run_engine(settings, goblins, plans, log):
-    status = err.status("Sharpening claws", spinner="dots12", spinner_style="green3")
+class StepTime(ProgressColumn):
+    """Time spent on the current step, so a long testssl run still shows it is alive."""
 
-    def progress(label: str) -> None:
-        host, _, step = label.partition(": ")
-        status.update(f"[green3]{host}[/] [grey62]>[/] [bold]{step or host}[/]")
+    def render(self, task) -> Text:
+        since = task.fields.get("since")
+        if since is None:
+            return Text("")
+        seconds = int(time.monotonic() - since)
+        return Text(f"{seconds // 60}:{seconds % 60:02d}", style="grey62")
+
+
+class ScanProgress:
+    """Two bars: all targets, and the target being scanned. Between steps the bars creep
+    towards the end of the current step, so they keep moving during long modules."""
+
+    CREEP = 0.04  # share of the remaining step covered per tick
+    TICK = 0.1
+
+    def __init__(self, console: Console) -> None:
+        self.bars = Progress(
+            SpinnerColumn("dots12", style="green3", finished_text=" "),
+            TextColumn("{task.description}", markup=True),
+            BarColumn(
+                bar_width=36,
+                style="grey23",
+                complete_style="green3",
+                finished_style="green4",
+            ),
+            TextColumn("[bold green3]{task.percentage:>3.0f}%"),
+            StepTime(),
+            console=console,
+            transient=True,
+        )
+        self.overall = self.bars.add_task("[bold]Sharpening claws[/]", total=1000)
+        self.current = self.bars.add_task("", total=1000, visible=False)
+        self.step: Step | None = None
+        self.position = 0.0  # 0..1 within the current target
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._creep, daemon=True)
+
+    def __enter__(self) -> ScanProgress:
+        self.bars.start()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1)
+        self.bars.stop()
+
+    def stop(self) -> None:
+        self.bars.stop()
+
+    def start(self) -> None:
+        self.bars.start()
+
+    def message(self, text: str) -> None:
+        self.bars.update(self.overall, description=text)
+
+    def update(self, step: Step) -> None:
+        first = self.step is None or step.target != self.step.target
+        self.step = step
+        self.position = step.done / step.total
+        label = "done" if step.label == "done" else step.label
+        self.bars.update(
+            self.current,
+            visible=True,
+            description=f"[green3]{step.host}[/] [grey62]>[/] [bold]{label}[/]",
+            since=time.monotonic(),
+        )
+        if first:
+            self.bars.reset(self.current, total=1000, visible=True, since=time.monotonic())
+        self.bars.update(
+            self.overall,
+            description=f"[bold]Target {step.target + 1} of {step.targets}[/]",
+        )
+        self._draw()
+
+    def _draw(self) -> None:
+        step = self.step
+        if step is None:
+            return
+        self.bars.update(self.current, completed=self.position * 1000)
+        overall = (step.target + self.position) / step.targets
+        self.bars.update(self.overall, completed=overall * 1000)
+
+    def _creep(self) -> None:
+        while not self._stop.wait(self.TICK):
+            step = self.step
+            if step is None or step.done >= step.total:
+                continue
+            end = (step.done + 0.95) / step.total
+            if self.position < end:
+                self.position += (end - self.position) * self.CREEP
+                self._draw()
+
+
+def run_engine(settings, goblins, plans, log, renderer=None):
+    bars = ScanProgress(err)
+
+    def progress(step: Step) -> None:
+        bars.update(step)
 
     async def on_blocked(reason: str) -> str:
-        status.stop()
+        bars.stop()
         err.print(f"[bold gold1]The target keeps blocking requests:[/] {reason}")
         choice = await asyncio.to_thread(
             Prompt.ask,
@@ -266,7 +446,7 @@ def run_engine(settings, goblins, plans, log):
             default="stop",
             console=err,
         )
-        status.start()
+        bars.start()
         return choice
 
     engine = Engine(settings, goblins, progress=progress, on_blocked=on_blocked, request_log=log)
@@ -276,7 +456,7 @@ def run_engine(settings, goblins, plans, log):
 
         def on_sigint() -> None:
             engine.interrupt()
-            status.update("[bold red]Interrupted, stopping and printing results so far[/]")
+            bars.message("[bold red]Interrupted, stopping and printing results so far[/]")
             loop.remove_signal_handler(signal.SIGINT)
 
         loop.add_signal_handler(signal.SIGINT, on_sigint)
@@ -285,15 +465,12 @@ def run_engine(settings, goblins, plans, log):
         finally:
             loop.remove_signal_handler(signal.SIGINT)
 
-    status.start()
     try:
-        results = asyncio.run(main())
+        with bars:
+            results = asyncio.run(main())
     except KeyboardInterrupt:
-        status.stop()
         err.print("[bold red]Stopped immediately.[/] No results were printed.")
         raise typer.Exit(130) from None
-    finally:
-        status.stop()
     return results, engine.interrupted
 
 

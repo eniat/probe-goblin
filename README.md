@@ -83,6 +83,14 @@ probegoblin scan https://example.com --rate 2 --concurrency 2 --max-requests 200
 probegoblin scan https://example.com --request-log requests.log --yes
 ```
 
+```bash
+probegoblin scan https://example.com --login /portal/signin --proxy http://127.0.0.1:8080
+```
+
+```bash
+probegoblin scan -f targets.txt --json results.json --html report.html
+```
+
 ### Options
 
 - `-f, --file`: one URL per line; blank lines and `#` comments ignored; targets run one after another.
@@ -92,10 +100,15 @@ probegoblin scan https://example.com --request-log requests.log --yes
 - `--cookie`, `--header`: sent on every request to the target and in the browser (target host only). Masked as `<masked>` in all output.
 - `--rate`, `--concurrency`, `--max-requests`: defaults 3 per second, 3, 300 per target.
 - `--save <file>`: the same output as plain text. If the file exists you are asked before it is overwritten; with `--yes` a timestamped name is used instead.
+- `--json <file>`: every finding (OK and NOT ASSESSED included), table and target summary as JSON, one file for the whole run, with `schema` and `version` fields. Secrets are masked as in the terminal.
+- `--html <file>`: one self-contained HTML report for the whole run, in the terminal's colours. Filters by level, target, module and text, OK hidden by default, collapsible findings and a copy button on each reproduce command. No external scripts, fonts or styles, so it opens offline. Existing files are handled as for `--save`.
+- `--login <path or URL>`: a login page with an unusual path, repeatable. Always fetched and treated as a login page (cookies, cache, clickjacking, remember me, browser stage first). A path applies to every target, a full URL only to its own host.
+- `--proxy <url>`: send ProbeGoblin's own requests, the Chromium browser stage, wafw00f and whatweb through a proxy such as Burp, so the traffic shows in its history. testssl never uses it (the proxy would answer the TLS handshakes), nor do lookups to OSV, npm and NVD. Not with `--ip`: set a hostname resolution override in the proxy instead. Checked for a listener at pre-flight; turn interception off before the run.
 - `--request-log <file>`: one line per Python request (UTC time, method, URL, status, module).
 - `--yes`: no prompts. If the target keeps blocking (5 consecutive 429 or 503, or unexpected 403), the scan stops and affected modules report `Not assessed`.
 - `--verbose`: also list passed checks.
 - `--no-color`, `--config <file>`, `--version`.
+- Progress: one bar for all targets and one for the current target, naming the step (page store, browser, module) with time spent on it. The bars move between steps, so long modules such as testssl still show progress. They are not part of `--save`, `--json` or `--html`.
 - Ctrl+C stops requests and tools cleanly and prints what was collected; unfinished modules show `Not assessed: interrupted`. A second Ctrl+C quits immediately.
 
 ### Other commands
@@ -172,6 +185,8 @@ Requests are extra Python requests beyond the shared page store.
 
 - Every cookie from `Set-Cookie` (including on redirects) and every cookie set by JavaScript in the browser.
 - Secure, HttpOnly, SameSite, lifetime, Domain, Path, duplicates, `__Host-` and `__Secure-` rules, judged against the cookie's likely purpose (session, CSRF, analytics, preference, load balancer).
+- `Remember me option on login form` (LOW): a form with a password field and a checkbox named or labelled remember me, keep me signed in, stay logged in or remember this device. Read from fetched HTML and from the browser's DOM, so script-built login pages count.
+- The manual check for cookies after login includes replaying the old session cookie after logout (session invalidation).
 - Requests: none.
 - Limits:
     - Cookies issued after login are not seen; this is always listed as a manual check.
@@ -234,11 +249,12 @@ Requests are extra Python requests beyond the shared page store.
 ### DisclosureGoblin `--disclosure`
 
 - `/.git/HEAD`, `/.env`, `/.DS_Store`, server-status and server-info, phpinfo, `web.config`, cross-domain policies, backup archives, configurable in the config file.
-- Tech path packs (WordPress, Drupal, Joomla, Spring Boot, Laravel, Symfony, ASP.NET, Tomcat) when the technology is detected or seen in responses.
+- Tech path packs (WordPress, Drupal, Joomla, Spring Boot, Laravel, Symfony, ASP.NET) when the technology is detected or seen in responses.
+- `Admin interface reachable` (MEDIUM): 20 admin and management paths (`/admin`, `/administrator/`, `/wp-admin/`, Tomcat Manager and Host Manager, phpMyAdmin, Adminer, Jenkins, WebLogic, JBoss, Felix, Solr, Kibana, Grafana, Umbraco, TYPO3, Sitecore and others). A 401 counts as reachable. A 200 counts only when it is not the not-found page or the home page and shows a login form or the product's name in its title. 403 is not raised.
 - Content is confirmed (for example `ref:` in `.git/HEAD`, `KEY=value` lines in `.env`) and compared with three not-found baselines before anything is reported. At most 4 KB of each file is read; the heap dump is checked with HEAD only.
 - Every stored response is scanned for stack traces, debug pages, internal paths, default pages and directory listings.
 - Source maps confirmed with a 1 KB read; security.txt parsed against RFC 9116.
-- Requests: about 15 to 30.
+- Requests: about 35 to 50.
 - Limits:
     - Fixed path lists, no brute forcing.
     - A 403 on a dotfile is only reported when the not-found baseline differs.
@@ -275,6 +291,7 @@ Requests are extra Python requests beyond the shared page store.
 - For each library: detected version and method, latest version and release date (npm), end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
 - A filename alone never gives a version: the library shows `Unknown`.
 - Third-party scripts without SRI.
+- Third-party script hosts are looked up in DNS (no request is sent to them). `Script loaded from an unregistered domain` (HIGH) when the host's domain does not exist, as anyone could register it; `Script host does not resolve` (INFO) when the domain exists but the host does not. A resolver that denies the top-level domain too is not trusted and the check is not assessed.
 - Requests: none (lookups go to the intelligence sources).
 - Limits:
     - A CVE is only reported when the version is inside the published affected range, but the vulnerable function may not be used.

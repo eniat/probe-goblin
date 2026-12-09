@@ -6,6 +6,7 @@ import os
 import tomllib
 from pathlib import Path
 
+import httpx
 from pydantic import BaseModel, Field
 
 from probegoblin import __version__
@@ -111,6 +112,24 @@ class Settings(BaseModel):
     pinned_ip: str | None = Field(default=None, exclude=True)
     assume_yes: bool = Field(default=False, exclude=True)
     verbose: bool = Field(default=False, exclude=True)
+    login: list[str] = Field(default_factory=list, exclude=True)  # paths or full URLs
+    proxy: str | None = Field(default=None, exclude=True)
+
+    def login_urls(self, target: str) -> list[str]:
+        """--login values that apply to this target: paths on every target, full URLs only on
+        their own scheme, host and port."""
+        base = httpx.URL(target)
+        out = []
+        for value in self.login:
+            if value.startswith("/"):
+                url = base.copy_with(query=None, fragment=None).join(value)
+            else:
+                url = httpx.URL(value)
+                if (url.scheme, url.host, url.port) != (base.scheme, base.host, base.port):
+                    continue
+            if str(url) not in out:
+                out.append(str(url))
+        return out
 
     @property
     def known_paths(self) -> list[str]:

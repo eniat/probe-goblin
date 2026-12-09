@@ -302,6 +302,33 @@ def test_disclosure_confirms_content():
 
 
 @respx.mock
+def test_admin_interfaces_are_medium():
+    respx.get(f"{TARGET}manager/html").respond(
+        401, text="denied", headers={"WWW-Authenticate": 'Basic realm="Tomcat Manager Application"'}
+    )
+    respx.get(f"{TARGET}phpmyadmin/").respond(
+        200, html="<title>phpMyAdmin</title><p>Welcome to phpMyAdmin</p>"
+    )
+    respx.get(f"{TARGET}wp-admin/").respond(
+        302, headers={"Location": f"{TARGET}wp-login.php?redirect_to=x"}
+    )
+    respx.get(f"{TARGET}wp-login.php?redirect_to=x").respond(
+        200, html="<title>Log In</title><form><input type=password name=pwd></form>"
+    )
+    respx.get(f"{TARGET}admin").respond(403, text="no")
+    respx.get(f"{TARGET}jenkins/").respond(200, html="<title>Home</title>")  # not the panel
+    respx.route(host="app.example.com").respond(404, text="nope")
+    result = run(DisclosureGoblin().run(disclosure_ctx()))
+    admin = {f.affected_url: f for f in result.findings if f.title == "Admin interface reachable"}
+    assert set(admin) == {f"{TARGET}manager/html", f"{TARGET}phpmyadmin/", f"{TARGET}wp-admin/"}
+    assert all(f.status == Status.MEDIUM for f in admin.values())
+    tomcat = admin[f"{TARGET}manager/html"].observed
+    assert tomcat.startswith("Tomcat Manager at ") and "asks for credentials" in tomcat
+    assert "login form" in admin[f"{TARGET}wp-admin/"].observed
+    assert "Tomcat Manager present" not in titles(result, *PROBLEMS, Status.INFO)
+
+
+@respx.mock
 def test_disclosure_soft_404_catch_all_reports_nothing():
     page = "<html><title>Shop</title>Welcome</html>"
     respx.route(host="app.example.com").respond(200, html=page)

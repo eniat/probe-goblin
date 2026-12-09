@@ -177,13 +177,18 @@ class SafeClient:
             headers["Cookie"] = settings.cookie
         # A jar that accepts nothing: every request carries only what the tester supplied.
         jar = http.cookiejar.CookieJar(policy=_RejectAll())
+        if transport is None:
+            if settings.proxy:  # never with --ip, the CLI refuses that combination
+                transport = httpx.AsyncHTTPTransport(proxy=settings.proxy, verify=False)
+            else:
+                transport = PinnedTransport(scope.host, settings.pinned_ip, verify=False)
         self._client = httpx.AsyncClient(
             headers=headers,
             cookies=jar,
             timeout=settings.timeout,
             verify=False,
             follow_redirects=False,
-            transport=transport or PinnedTransport(scope.host, settings.pinned_ip, verify=False),
+            transport=transport,
         )
 
     async def aclose(self) -> None:

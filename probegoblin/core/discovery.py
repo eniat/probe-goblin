@@ -33,7 +33,7 @@ COMPARE_BYTES = 16384
 
 def estimate_requests(settings: Settings) -> int:
     """Upper bound of requests the page store can send, before redirects."""
-    fixed = 1 + 3 + 2 + len(settings.known_paths) + 1 + MAX_CHILD_SITEMAPS
+    fixed = 1 + 3 + 2 + len(settings.known_paths) + len(settings.login) + 1 + MAX_CHILD_SITEMAPS
     return fixed + settings.max_robots_urls + settings.max_js_files + MAX_LICENSE_FILES
 
 
@@ -220,6 +220,8 @@ class Discovery:
                 *[(str(root.join(path)), "known_path") for path in self.settings.known_paths],
             ]
         )
+        # --login pages: always treated as login pages, whatever their path or content.
+        await self.gather([(url, "login_option") for url in self.settings.login_urls(self.target)])
         store.robots = robots
         await self._sitemaps(robots, sitemap)
         await self._robots_urls()
@@ -395,3 +397,5 @@ class Discovery:
                 info = parse_html(page.text)
                 store.html[page.url] = info
             page.tags |= tag_page(page, info)
+            if page.source == "login_option" and page.status is not None:
+                page.tags = (page.tags - {"other", "account"}) | {"login"}

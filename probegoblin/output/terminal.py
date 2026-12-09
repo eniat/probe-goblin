@@ -146,6 +146,7 @@ class Renderer:
         cap: int,
         browser_loads: int,
         browser_note: str | None,
+        extras: list[tuple[str, str]] | None = None,
     ) -> None:
         grid = RichTable.grid(padding=(0, 2))
         grid.add_column(style="bold green3", no_wrap=True)
@@ -172,6 +173,8 @@ class Renderer:
         else:
             loads = f"none ({browser_note})" if browser_note else "none"
         grid.add_row("Browser", loads)
+        for label, value in extras or []:
+            grid.add_row(label, value)
         self.console.print(
             Panel(grid, title="[bold]Pre-flight[/]", border_style="green4", expand=False)
         )
