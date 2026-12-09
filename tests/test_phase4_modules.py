@@ -101,6 +101,12 @@ def test_retire_cdn_url_banner_and_filename():
     assert any(h.version == "1.12.4" and h.method == "version banner" for h in banner)
 
 
+def test_retire_scans_past_the_first_400kb():
+    filler = "var a=1;" * 100_000  # 800 KB of bundle before the library
+    hits = _retire.scan_content(f"{TARGET}vendor.js", filler + "/*! jQuery v3.5.1 | (c) JS */")
+    assert any(h.npm == "jquery" and h.version == "3.5.1" for h in hits)
+
+
 # JSGoblin
 
 
@@ -183,6 +189,30 @@ def test_jsgoblin_without_browser_reports_runtime_not_assessed():
     result = run(JSGoblin().run(ctx))
     na = [f for f in result.findings if f.title == "Runtime library detection"]
     assert na and "Chromium not installed" in na[0].observed
+
+
+@respx.mock
+def test_jsgoblin_reads_license_files_and_reports_unscanned_scripts():
+    intel_routes()
+    ctx = make_ctx([make_page(TARGET, source="landing")], settings=fast_settings(max_js_files=2))
+    ctx.store.js_licenses = [
+        make_page(
+            f"{TARGET}js/main.js.LICENSE.txt",
+            headers=[("Content-Type", "text/plain")],
+            body="/*! jQuery v3.5.1 | (c) JS Foundation */",
+        )
+    ]
+    ctx.store.js_wanted, ctx.store.js_done = 5, True
+    ctx.store.js_failed = [f"{TARGET}js/a.js (403)"]
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "jQuery"][0]
+    assert row[1] == "3.5.1" and row[7].endswith("main.js.LICENSE.txt")
+    gap = [f for f in result.findings if f.title == "Some JavaScript files not scanned"][0]
+    assert gap.status == Status.NOT_ASSESSED
+    assert gap.observed.splitlines() == [
+        "3 of 5 same-host scripts not fetched (max_js_files is 2 in the config file)",
+        f"1 same-host script failed: {TARGET}js/a.js (403)",
+    ]
 
 
 def test_sri_missing_on_third_party_scripts():

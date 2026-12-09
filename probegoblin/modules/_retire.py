@@ -11,6 +11,9 @@ from functools import lru_cache
 from probegoblin.core import datafiles
 
 VERSION = r"[0-9][0-9.a-z_\-]+"
+# Whole files: vendor bundles concatenate many libraries, often well past the first few
+# hundred KB. Fetches are already capped at max_js_bytes (5 MB by default).
+MAX_SCAN_CHARS = 8 * 1024 * 1024
 # RetireJS names that differ from the npm package.
 NPM_NAMES = {
     "angularjs": "angular",
@@ -110,7 +113,7 @@ def scan_url(url: str) -> list[StaticHit]:
 
 def scan_content(url: str, text: str, raw: bytes | None = None) -> list[StaticHit]:
     hits = []
-    sample = text[:400000]
+    sample = text[:MAX_SCAN_CHARS]
     for rule in rules()[0]:
         if rule.kind == "filecontent":
             match = rule.regex.search(sample)

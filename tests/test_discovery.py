@@ -132,6 +132,27 @@ def test_js_file_limit():
 
 
 @respx.mock
+def test_js_failures_and_license_files():
+    scripts = '<script src="/js/main.js"></script><script src="/js/blocked.js"></script>'
+    respx.get(TARGET).respond(200, html=f"<html>{scripts}</html>")
+    respx.get(f"{TARGET}js/main.js").respond(
+        200,
+        text="/*! For license information please see main.js.LICENSE.txt */\n!function(){}();",
+        headers={"Content-Type": "text/javascript"},
+    )
+    respx.get(f"{TARGET}js/blocked.js").respond(403, text="denied")
+    license_route = respx.get(f"{TARGET}js/main.js.LICENSE.txt").respond(
+        200, text="/*! jQuery v3.5.1 | (c) JS Foundation */", headers={"Content-Type": "text/plain"}
+    )
+    respx.route(host="app.example.com").respond(404)
+    store = discover()
+    assert license_route.called
+    assert [p.url for p in store.js_licenses] == [f"{TARGET}js/main.js.LICENSE.txt"]
+    assert store.js_wanted == 2 and store.js_done
+    assert store.js_failed == [f"{TARGET}js/blocked.js (403)"]
+
+
+@respx.mock
 def test_request_cap_stops_discovery_cleanly():
     respx.route(host="app.example.com").respond(404)
     store = discover(fast_settings(max_requests=5))

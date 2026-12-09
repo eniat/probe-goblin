@@ -49,6 +49,7 @@ DEBUG_HEADERS = {
     "x-debug-token": "Symfony profiler token",
     "x-debug-token-link": "Symfony profiler link",
 }
+TIMING_EXAMPLE = 80
 TIMING_HEADERS = {
     "x-runtime": "server processing time",
     "server-timing": "server timing breakdown",
@@ -224,6 +225,7 @@ class TechnologyGoblin(Goblin):
     def _headers(self, ctx: TargetContext) -> list[Finding]:
         findings: list[Finding] = []
         seen: set[tuple[str, str, str]] = set()
+        timing: dict[str, list[tuple[str, str, str]]] = {}  # lower name -> (url, name, value)
         for page in ctx.store.all_pages():
             if page.status is None or page.source == "baseline":
                 continue
@@ -234,10 +236,42 @@ class TechnologyGoblin(Goblin):
                     if marker in seen:
                         continue
                     seen.add(marker)
+                    if lower in TIMING_HEADERS:
+                        timing.setdefault(lower, []).append((hop.url, key, value))
+                        continue
                     finding = self._header_finding(ctx, hop.url, key, lower, value)
                     if finding:
                         findings.append(finding)
+        if timing:
+            findings.append(self._timing(ctx, timing))
         return merge_across_pages(findings)
+
+    def _timing(self, ctx: TargetContext, timing: dict[str, list[tuple[str, str, str]]]) -> Finding:
+        """Timing values change on every response, so one finding covers every header and URL."""
+        lines = []
+        for lower, seen in timing.items():
+            urls = list(dict.fromkeys(url for url, _, _ in seen))
+            _, key, value = seen[0]
+            example = value if len(value) <= TIMING_EXAMPLE else value[: TIMING_EXAMPLE - 3] + "..."
+            count = f"{len(urls)} response" + ("s" if len(urls) > 1 else "")
+            lines.append(f"{key} ({TIMING_HEADERS[lower]}) on {count}, e.g. {key}: {example}")
+        first = next(iter(timing.values()))[0][0]
+        names = [seen[0][1] for seen in timing.values()]
+        all_urls = list(dict.fromkeys(url for seen in timing.values() for url, _, _ in seen))
+        if len(all_urls) > 1:
+            shown = ", ".join(all_urls[1:4])
+            more = len(all_urls) - 4
+            lines.append(f"Also on: {shown}" + (f" and {more} more" if more > 0 else ""))
+        pattern = "|".join(timing)  # fixed header names, nothing to escape
+        return self.finding(
+            title="Timing headers disclose server processing time",
+            status=Status.INFO,
+            affected_url=first,
+            observed="\n".join(lines),
+            why_it_matters="Timing detail can help an attacker compare code paths.",
+            remediation=f"Remove {', '.join(names)} from production responses if not needed.",
+            reproduce=[ctx.curl(first, "-sI") + f" | grep -iE '^({pattern}):'"],
+        )
 
     def _header_finding(
         self, ctx: TargetContext, url: str, key: str, lower: str, value: str
@@ -256,16 +290,6 @@ class TechnologyGoblin(Goblin):
                     "which records request data such as headers, cookies and queries."
                 ),
                 remediation="Disable the profiler and debug mode in production (APP_ENV=prod).",
-                reproduce=reproduce,
-            )
-        if lower in TIMING_HEADERS:
-            return self.finding(
-                title=f"{key} header discloses {TIMING_HEADERS[lower]}",
-                status=Status.INFO,
-                affected_url=url,
-                observed=f"{key}: {value}",
-                why_it_matters="Timing detail can help an attacker compare code paths.",
-                remediation=f"Remove {key} from production responses if it is not needed.",
                 reproduce=reproduce,
             )
         if lower not in DISCLOSURE_HEADERS:

@@ -120,6 +120,7 @@ class JSGoblin(Goblin):
         for note in intel.notes:
             result.findings.append(self.not_assessed(ctx.target, "Vulnerability lookups", note))
         result.findings.extend(self._sri(ctx))
+        result.findings.extend(self._coverage(ctx))
         if not libs and not result.findings:
             result.not_assessed_reason = "no JavaScript libraries identified"
         return result
@@ -177,7 +178,9 @@ class JSGoblin(Goblin):
                 else:
                     lib.static.setdefault(hit.version, set()).add(hit.method)
                 lib.files.setdefault(hit.version, url)
-        for url, text, raw in sources:
+        # Banners webpack moved out of bundles: the license file names each bundled library.
+        licenses = [(p.final_url or p.url, p.text, None) for p in ctx.store.js_licenses]
+        for url, text, raw in sources + licenses:
             for hit in _retire.scan_content(url, text, raw):
                 lib = get(hit.npm, hit.library)
                 lib.present = True
@@ -372,6 +375,46 @@ class JSGoblin(Goblin):
                 )
             )
         return out
+
+    def _coverage(self, ctx: TargetContext) -> list[Finding]:
+        """Say which scripts were never looked at, so a short library list is not mistaken for
+        a complete one."""
+        store = ctx.store
+        lines = []
+        if not store.js_done and store.limit_reason:
+            lines.append(f"Same-host scripts were not fetched: {store.limit_reason}")
+        skipped = store.js_wanted - ctx.settings.max_js_files
+        if skipped > 0:
+            lines.append(
+                f"{skipped} of {store.js_wanted} same-host scripts not fetched (max_js_files "
+                f"is {ctx.settings.max_js_files} in the config file)"
+            )
+        if store.js_failed:
+            shown = ", ".join(store.js_failed[:5])
+            more = len(store.js_failed) - 5
+            noun = "script" if len(store.js_failed) == 1 else "scripts"
+            lines.append(
+                f"{len(store.js_failed)} same-host {noun} failed: {shown}"
+                + (f" and {more} more" if more > 0 else "")
+            )
+        if not lines:
+            return []
+        return [
+            self.finding(
+                title="Some JavaScript files not scanned",
+                status=Status.NOT_ASSESSED,
+                affected_url=ctx.target,
+                observed="\n".join(lines),
+                why_it_matters=(
+                    "Libraries only in these files were not looked for. Scripts the browser "
+                    "loaded are still scanned, so this matters most when the browser did not run."
+                ),
+                manual_steps=[
+                    "Load the page in a browser and check DevTools > Sources for vendor bundles "
+                    "and their version banners."
+                ],
+            )
+        ]
 
     def _sri(self, ctx: TargetContext) -> list[Finding]:
         missing: list[str] = []

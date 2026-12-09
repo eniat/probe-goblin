@@ -145,6 +145,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - Server, language, framework, CMS, JS frameworks, CDN, proxy, hosting and integrations, from the webappanalyzer fingerprints (headers, cookies, HTML, meta, script URLs and content, robots.txt, plus JS globals and DOM from the browser).
 - Version and debug headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Debug-Token`, `X-Runtime`, `Server-Timing` and similar).
+- Timing headers (`Server-Timing`, `X-Runtime`, `X-Envoy-Upstream-Service-Time`) are one INFO finding for the whole run, with a count of responses per header and one example value.
 - Favicon mmh3 hash (Shodan format), matched against a small set of verified hashes and always printed.
 - whatweb at aggression 1 as a second opinion, with redirects off.
 - With `NVD_API_KEY`: CVEs for server-side versions.
@@ -191,6 +192,7 @@ Requests are extra Python requests beyond the shared page store.
 ### CacheGoblin `--cache`
 
 - Cache-Control, Pragma, Expires and Vary on login, account, password reset and API responses, judged by what the page contains (password form, anti-CSRF token, session cookie).
+- When none of those pages is found, the landing page is checked instead and every problem is INFO, titled `Landing page ...`.
 - With `--cookie`: compares the authenticated and anonymous responses for the same pages.
 - Requests: up to 4 with `--cookie`, otherwise none.
 - Limits:
@@ -267,7 +269,9 @@ Requests are extra Python requests beyond the shared page store.
 ### JSGoblin `--javascript`
 
 - Runtime: 170 libraries read from the live page by property reads only; 125 of the expressions are verified in Chromium against the real npm packages, the rest are labelled "expression not verified".
-- Static: RetireJS signatures for CDN URLs, version banners, code signatures and file hashes, on same-host and third-party scripts.
+- Static: RetireJS signatures for CDN URLs, version banners, code signatures and file hashes, on same-host and third-party scripts. Whole files are scanned, up to `max_js_bytes`.
+- webpack license files: when a bundle says `For license information please see main.js.LICENSE.txt`, that file is fetched (up to 10) and scanned, as it holds the banners minification removed from the bundle.
+- `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, and discovery that stopped before scripts were fetched.
 - For each library: detected version and method, latest version and release date (npm), end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
 - A filename alone never gives a version: the library shows `Unknown`.
 - Third-party scripts without SRI.
@@ -275,6 +279,7 @@ Requests are extra Python requests beyond the shared page store.
 - Limits:
     - A CVE is only reported when the version is inside the published affected range, but the vulnerable function may not be used.
     - Some libraries expose no version and show as present only.
+    - Libraries compiled into a bundle with their banners stripped and no license file expose neither a global nor a banner, and cannot be detected.
 
 ### MethodsGoblin `--methods`
 

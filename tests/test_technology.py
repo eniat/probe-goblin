@@ -60,6 +60,30 @@ def test_header_without_version_is_info(monkeypatch):
     assert hit and hit[0].status == Status.INFO
 
 
+def test_timing_headers_combine_into_one_finding(monkeypatch):
+    pages = [
+        make_page(
+            TARGET,
+            headers=[("Server-Timing", "app;dur=12.5"), ("X-Runtime", "0.0123")],
+            source="landing",
+        ),
+        make_page(f"{TARGET}login", headers=[("Server-Timing", "app;dur=40.1, db;dur=3")]),
+        make_page(f"{TARGET}about", headers=[("Server-Timing", "app;dur=7")]),
+    ]
+    result, _ = tech_run(pages, monkeypatch)
+    timing = [f for f in result.findings if "timing" in f.title.lower() or "X-Runtime" in f.title]
+    assert len(timing) == 1
+    hit = timing[0]
+    assert hit.title == "Timing headers disclose server processing time"
+    assert hit.status == Status.INFO and hit.affected_url == TARGET
+    assert hit.observed.splitlines() == [
+        "Server-Timing (server timing breakdown) on 3 responses, e.g. Server-Timing: app;dur=12.5",
+        "X-Runtime (server processing time) on 1 response, e.g. X-Runtime: 0.0123",
+        f"Also on: {TARGET}login, {TARGET}about",
+    ]
+    assert hit.reproduce[0].endswith("| grep -iE '^(server-timing|x-runtime):'")
+
+
 def test_debug_token_is_medium(monkeypatch):
     landing = make_page(
         TARGET,

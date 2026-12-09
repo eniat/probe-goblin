@@ -22,6 +22,7 @@ from probegoblin.core import jsruntime
 from probegoblin.core.cookies import SetCookie
 
 NETWORK_IDLE_MS = 15000
+CAPTURE_WAIT_S = 20
 FRAME_WAIT_MS = 10000
 MAX_SCRIPT_BYTES = 5 * 1024 * 1024
 MAX_AUTH_PAGES = 3
@@ -303,6 +304,10 @@ class BrowserStage:
                 result.dom_matches = await page.evaluate(jsruntime.DOM_QUERY, self.dom_queries)
         except Exception as exc:
             result.error = result.error or f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+        # Script bodies can only be read while the page is open, so wait for them first.
+        pending = [task for task in self._tasks if not task.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=CAPTURE_WAIT_S)
         await page.close()
         return result
 

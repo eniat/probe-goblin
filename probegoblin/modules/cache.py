@@ -13,6 +13,10 @@ from probegoblin.core.registry import Goblin
 TOKEN_FIELD = re.compile(r"csrf|xsrf|_token|authenticity|requestverificationtoken|nonce", re.I)
 REF = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control"
 MAX_COMPARE = 4
+FALLBACK_NOTE = (
+    " No login, account, password reset or API page was found, so the landing page was checked "
+    "instead. Lower impact unless it shows user-specific content."
+)
 
 
 def parse_cache_control(value: str | None) -> dict[str, str]:
@@ -57,10 +61,14 @@ class CacheGoblin(Goblin):
             if p.ok and ("api_docs" in p.tags or p.content_type.endswith("json"))
         ]
         targets = list({p.final_url or p.url: p for p in sensitive + api}.values())
-        if not targets:
-            result.not_assessed_reason = "no login, account, password reset or API responses"
-            return result
         findings: list[Finding] = []
+        if not targets:
+            # Nothing sensitive found: still report the landing page's policy, capped at INFO.
+            landing = ctx.store.landing
+            if landing is None or not landing.ok:
+                result.not_assessed_reason = "no login, account, password reset or API responses"
+                return result
+            findings.extend(self._assess(ctx, landing, fallback=True))
         for page in targets:
             findings.extend(self._assess(ctx, page))
         findings.extend(self._consistency(ctx, sensitive))
@@ -87,16 +95,26 @@ class CacheGoblin(Goblin):
             reasons.append("authenticated API response")
         return bool(reasons), ", ".join(dict.fromkeys(reasons))
 
-    def _assess(self, ctx: TargetContext, page: Page) -> list[Finding]:
+    def _assess(self, ctx: TargetContext, page: Page, fallback: bool = False) -> list[Finding]:
+        """fallback: the landing page, checked because no sensitive page was found. Every
+        problem is INFO and titles name the landing page."""
         url = page.final_url or page.url
         cc = parse_cache_control(page.header("cache-control"))
         observed = policy_label(page)
         sensitive, why_sensitive = self._contains_sensitive(ctx, page)
         context = f" The response contains: {why_sensitive}." if sensitive else ""
+        if fallback:
+            context += FALLBACK_NOTE
+            sensitive = True  # judge it as if it were sensitive, then lower the level
         reproduce = [ctx.curl(url, "-sI") + " | grep -iE '^(cache-control|pragma|expires|vary):'"]
         out: list[Finding] = []
 
         def add(status: Status, title: str, why: str, fix: str | None = None) -> None:
+            if fallback:
+                status = Status.INFO
+                title = title.replace("Sensitive page", "Landing page").replace(
+                    "sensitive page", "landing page"
+                )
             out.append(
                 self.finding(
                     title=title,
@@ -177,7 +195,7 @@ class CacheGoblin(Goblin):
         if not out:
             out.append(
                 self.finding(
-                    title="Caching of sensitive page",
+                    title="Caching of landing page" if fallback else "Caching of sensitive page",
                     status=Status.OK,
                     affected_url=url,
                     observed=observed,

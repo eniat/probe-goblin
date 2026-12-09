@@ -25,13 +25,16 @@ STATIC_EXT = re.compile(
 )
 LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 MAX_CHILD_SITEMAPS = 3
+MAX_LICENSE_FILES = 10
+# webpack's TerserPlugin moves /*! ... */ banners out of the bundle into this file.
+LICENSE_REF = re.compile(r"For license information please see ([\w.\-/]+\.LICENSE\.txt)")
 COMPARE_BYTES = 16384
 
 
 def estimate_requests(settings: Settings) -> int:
     """Upper bound of requests the page store can send, before redirects."""
     fixed = 1 + 3 + 2 + len(settings.known_paths) + 1 + MAX_CHILD_SITEMAPS
-    return fixed + settings.max_robots_urls + settings.max_js_files
+    return fixed + settings.max_robots_urls + settings.max_js_files + MAX_LICENSE_FILES
 
 
 @dataclass
@@ -48,6 +51,10 @@ class PageStore:
     offhost_urls: list[str] = field(default_factory=list)
     favicon: Page | None = None
     js: list[Page] = field(default_factory=list)
+    js_licenses: list[Page] = field(default_factory=list)  # bundle.js.LICENSE.txt files
+    js_wanted: int = 0  # same-host scripts referenced by the pages fetched
+    js_failed: list[str] = field(default_factory=list)  # "url (status)"
+    js_done: bool = False
     third_party_scripts: list[tuple[str, str]] = field(default_factory=list)  # (page, src)
     url_params: list[tuple[str, str, str]] = field(default_factory=list)  # (page, url, name)
     source_maps: list[str] = field(default_factory=list)
@@ -350,18 +357,32 @@ class Discovery:
                 url = self.absolute(ref, page.final_url)
                 if url is not None and str(url) not in store.source_maps:
                     store.source_maps.append(str(url))
+        store.js_wanted = len(wanted)
         wanted = wanted[: self.settings.max_js_files]
         pages = await self.gather(
             [(url, "js") for url in wanted], max_bytes=self.settings.max_js_bytes
         )
-        for page in pages:
+        licenses: list[str] = []
+        for url, page in zip(wanted, pages, strict=True):
             if page is None or not page.ok:
+                status = page.status if page is not None else None
+                store.js_failed.append(f"{url} ({status or 'no response'})")
                 continue
             store.js.append(page)
             for ref in source_maps_in(page.text):
                 url = self.absolute(ref, page.final_url)
                 if url is not None and str(url) not in store.source_maps:
                     store.source_maps.append(str(url))
+            for ref in LICENSE_REF.findall(page.text[-4096:] + page.text[:4096]):
+                url = self.absolute(ref, page.final_url)
+                if url is not None and self.same_host(url) and str(url) not in licenses:
+                    licenses.append(str(url))
+        found = await self.gather(
+            [(url, "js_license") for url in licenses[:MAX_LICENSE_FILES]],
+            max_bytes=self.settings.max_js_bytes,
+        )
+        store.js_licenses = [p for p in found if p is not None and p.ok and not p.is_html]
+        store.js_done = True
 
     def _finalise(self) -> None:
         store = self.store

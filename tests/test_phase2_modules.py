@@ -69,6 +69,22 @@ def test_cache_missing_header_judged_by_content():
     assert titles(run(CacheGoblin().run(ctx)), *PROBLEMS, Status.INFO) == set()
 
 
+def test_cache_falls_back_to_landing_page_at_info():
+    landing = make_page(
+        TARGET, headers=[("Cache-Control", "public, max-age=3600")], source="landing"
+    )
+    result = run(CacheGoblin().run(make_ctx([landing])))
+    assert result.not_assessed_reason is None
+    assert titles(result, *PROBLEMS) == set()
+    hit = [f for f in result.findings if f.title == "Landing page cacheable by shared caches"]
+    assert hit and hit[0].status == Status.INFO
+    assert "landing page was checked instead" in hit[0].why_it_matters
+    bare = run(CacheGoblin().run(make_ctx([make_page(TARGET, source="landing")])))
+    assert "No Cache-Control on landing page" in titles(bare, Status.INFO)
+    safe = make_page(TARGET, headers=[("Cache-Control", "no-store")], source="landing")
+    assert "Caching of landing page" in titles(run(CacheGoblin().run(make_ctx([safe]))), Status.OK)
+
+
 @respx.mock
 def test_cache_compares_without_session():
     route = respx.get(f"{TARGET}login").respond(200, html=LOGIN_HTML)
