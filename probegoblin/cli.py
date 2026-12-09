@@ -230,9 +230,7 @@ def scan(
     finally:
         if log:
             log.close()
-    for result in results:
-        renderer.target(result)
-    renderer.combined(results)
+    renderer.report(results)
     renderer.sign_off(results)
     if save_path:
         save_path.write_text(console.export_text(clear=False), encoding="utf-8")

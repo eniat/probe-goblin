@@ -13,7 +13,8 @@ from probegoblin import TAGLINE, __version__
 from probegoblin.core.models import ORDER, Finding, ModuleResult, Status, Table, TargetResult
 from probegoblin.core.preflight import TargetPlan
 from probegoblin.core.registry import Goblin
-from probegoblin.output import art
+from probegoblin.output import art, estate
+from probegoblin.output.estate import Group, Shared
 
 TITLE_SHADES = [
     "#b6f07a",
@@ -53,6 +54,7 @@ PLURAL = {
     Status.OK: ("ok", "ok"),
     Status.NOT_ASSESSED: ("not assessed", "not assessed"),
 }
+ALL_FIELDS = ("affected_url", *(attr for _, attr in estate.FIELDS))
 COUNT_STYLE = {
     Status.CRITICAL: "bold dark_red",
     Status.HIGH: "bold red3",
@@ -301,27 +303,36 @@ class Renderer:
         if finding.finding_id:
             head.append(f"  {finding.finding_id}", style="bold")
         head.append(f"  {self.mask(finding.title)}", style="bold")
+        self.console.print()
+        self.console.print(Padding(head, (0, 0, 0, 2)))
+        self.console.print(Padding(self._grid(finding, ALL_FIELDS), (0, 0, 0, 4)))
+
+    def _grid(self, finding: Finding, attrs: list[str] | tuple[str, ...]) -> RichTable:
+        """The labelled detail rows of a finding, limited to the attributes given."""
         grid = RichTable.grid(padding=(0, 2))
         grid.add_column(style="grey62", no_wrap=True, min_width=10)
         grid.add_column(overflow="fold")
-        grid.add_row("URL", self.mask(finding.affected_url))
-        if finding.observed:
+        if "affected_url" in attrs:
+            grid.add_row("URL", self.mask(finding.affected_url))
+        if "observed" in attrs and finding.observed:
             grid.add_row("Observed", self.mask(finding.observed))
-        if finding.expected:
+        if "expected" in attrs and finding.expected:
             grid.add_row("Expected", self.mask(finding.expected))
-        if finding.status != Status.OK:
+        if "why_it_matters" in attrs and finding.status != Status.OK:
             grid.add_row("Why", self.mask(finding.why_it_matters))
-        if finding.remediation:
+        if "remediation" in attrs and finding.remediation:
             grid.add_row("Fix", self.mask(finding.remediation))
-        for index, command in enumerate(finding.reproduce):
-            grid.add_row("Reproduce" if index == 0 else "", Text(self.mask(command), style="cyan"))
-        for index, step in enumerate(finding.manual_steps):
-            grid.add_row("Manual" if index == 0 else "", f"{index + 1}. {self.mask(step)}")
-        for index, ref in enumerate(finding.references):
-            grid.add_row("Ref" if index == 0 else "", Text(ref, style="grey62"))
-        self.console.print()
-        self.console.print(Padding(head, (0, 0, 0, 2)))
-        self.console.print(Padding(grid, (0, 0, 0, 4)))
+        if "reproduce" in attrs:
+            for index, command in enumerate(finding.reproduce):
+                label = "Reproduce" if index == 0 else ""
+                grid.add_row(label, Text(self.mask(command), style="cyan"))
+        if "manual_steps" in attrs:
+            for index, step in enumerate(finding.manual_steps):
+                grid.add_row("Manual" if index == 0 else "", f"{index + 1}. {self.mask(step)}")
+        if "references" in attrs:
+            for index, ref in enumerate(finding.references):
+                grid.add_row("Ref" if index == 0 else "", Text(ref, style="grey62"))
+        return grid
 
     def _footer(self, result: TargetResult) -> None:
         self.console.print()
@@ -329,6 +340,9 @@ class Renderer:
         summary = Text("Summary    ", style="bold green3")
         summary.append_text(counts_text(counts, include_zero=True))
         self.console.print(summary)
+        self._not_assessed(result)
+
+    def _not_assessed(self, result: TargetResult) -> None:
         missing: list[tuple[str, str]] = []
         for module in result.modules:
             if module.not_assessed_reason:
@@ -348,6 +362,175 @@ class Renderer:
             self.console.print(Text("Not requested (look like actions such as logout)", "bold"))
             for url in result.skipped_urls:
                 self.console.print(Text(f"  {self.mask(url)}", style="grey62"))
+
+    # Results
+
+    def report(self, results: list[TargetResult]) -> None:
+        """Per target for one target, as one assessment for several."""
+        if not estate.is_estate(results):
+            for result in results:
+                self.target(result)
+            self.combined(results)
+            return
+        groups, shared = estate.prepare(results)
+        names = estate.labels(results)
+        self._matrix(results, groups, names)
+        self._grouped(results, groups, names)
+        self._shared(shared, names)
+        self._targets(results, shared, names)
+
+    def _section(self, title: str) -> None:
+        self.console.print()
+        self.console.print(Rule(Text(title, style="bold green3"), align="left", style="green4"))
+
+    def _matrix(self, results: list[TargetResult], groups: list[Group], names: list[str]) -> None:
+        columns = estate.scanned(results)
+        rows = [g for g in groups if g.status in estate.MATRIX]
+        width = sum(max(len(names[i]), 6) + 3 for i in columns) + 50
+        keyed = width > self.console.width
+        self._section("Overview")
+        if keyed:
+            for number, index in enumerate(columns, start=1):
+                line = Text(f"  {number:>2}  ", style="bold green3")
+                line.append(names[index])
+                self.console.print(line)
+        table = RichTable(header_style="bold green3", border_style="grey42")
+        table.add_column("ID", style="grey62", no_wrap=True)
+        table.add_column("Finding", overflow="fold", min_width=24)
+        for number, index in enumerate(columns, start=1):
+            table.add_column(str(number) if keyed else names[index], justify="center")
+        for position, group in enumerate(rows):
+            cells = []
+            for index in columns:
+                status = group.status_on(index)
+                if status is None or status == Status.OK:
+                    cells.append(Text("·", style="grey42"))
+                else:
+                    # Style only the label, so centring pads with plain space between rows.
+                    cell = Text()
+                    cell.append(f" {estate.SHORT[status]} ", style=STATUS_STYLE[status][1])
+                    cells.append(cell)
+            table.add_row(
+                group.finding_id,
+                self.mask(group.title),
+                *cells,
+                end_section=position == len(rows) - 1,
+            )
+        if not rows:
+            table.add_row("", Text("nothing to report", style="green"), *("" for _ in columns))
+        counted = [self._counts(results[i].modules) for i in columns]
+        for label, status in (
+            ("Manual checks", Status.MANUAL_CHECK),
+            ("Not assessed", Status.NOT_ASSESSED),
+        ):
+            table.add_row(
+                "",
+                Text(label, style="grey62"),
+                *(Text(str(c.get(status, 0)), style="grey62") for c in counted),
+            )
+        table.add_row(
+            "",
+            Text("Requests sent", style="grey62"),
+            *(Text(str(results[i].requests_sent), style="grey62") for i in columns),
+        )
+        self.console.print(Padding(table, (1, 0, 0, 2)))
+        for index, result in enumerate(results):
+            if result.skipped_reason:
+                line = Text(f"  Skipped  {names[index]}: ", style="bold red3")
+                line.append(self.mask(result.skipped_reason), style="grey62")
+                self.console.print(line)
+
+    def _grouped(self, results: list[TargetResult], groups: list[Group], names: list[str]) -> None:
+        total = len(estate.scanned(results))
+        self._section(f"Findings across {total} targets")
+        hidden = 0
+        for group in groups:
+            shown = group
+            if not self.verbose:
+                kept = [(i, f) for i, f in group.instances if f.status != Status.OK]
+                hidden += len(group.instances) - len(kept)
+                if not kept:
+                    continue
+                shown = Group(group.module, group.title, group.finding_id, kept)
+            self._group(shown, names, total)
+        if hidden:
+            self.console.print(
+                Padding(Text(f"{hidden} ok (use --verbose to list)", "green"), (1, 0, 0, 2))
+            )
+
+    def _group(self, group: Group, names: list[str], total: int) -> None:
+        label, style = STATUS_STYLE[group.status]
+        head = Text()
+        head.append(f" {label} ", style=style)
+        head.append(f"  {group.finding_id}", style="bold")
+        head.append(f"  {self.mask(group.title)}", style="bold")
+        spread = f"   {len(group.targets)} of {total} targets"
+        if estate.identical(group):
+            spread += ", same result"
+        head.append(spread, style="grey62")
+        same, differ = estate.split_fields(group)
+        first = group.instances[0][1]
+        self.console.print()
+        self.console.print(Padding(head, (0, 0, 0, 2)))
+        # What every target shows goes above the list; how to read and fix it goes below.
+        above = self._grid(first, [a for a in same if a in estate.ABOVE])
+        if above.row_count:
+            self.console.print(Padding(above, (0, 0, 0, 4)))
+        for index, finding in group.instances:
+            name = Text(names[index], style="bold green3")
+            if finding.status != group.status:
+                own, own_style = STATUS_STYLE[finding.status]
+                name.append("  ")
+                name.append(f" {own} ", style=own_style)
+            self.console.print(Padding(name, (0, 0, 0, 4)))
+            self.console.print(
+                Padding(self._grid(finding, ["affected_url", *differ]), (0, 0, 0, 6))
+            )
+        below = self._grid(first, [a for a in same if a not in estate.ABOVE])
+        if below.row_count:
+            self.console.print(Padding(below, (0, 0, 0, 4)))
+
+    def _shared(self, shared: list[Shared], names: list[str]) -> None:
+        if not shared:
+            return
+        self._section("Shared infrastructure")
+        for item in shared:
+            grid = RichTable.grid(padding=(0, 2))
+            grid.add_column(style="bold green3", no_wrap=True)
+            grid.add_column(overflow="fold")
+            grid.add_row("Targets", ", ".join(names[i] for i in item.targets))
+            for name, value in item.facts:
+                grid.add_row(name, self.mask(value))
+            if item.tables:
+                titles = ", ".join(table.title for _, table in item.tables)
+                grid.add_row("Tables", f"{titles} (shown once below)")
+            title = f"[bold]Shared by {len(item.targets)} targets[/]"
+            self.console.print()
+            self.console.print(
+                Padding(Panel(grid, title=title, border_style="green4", expand=False), (0, 0, 0, 2))
+            )
+            for _, table in item.tables:
+                self._table(table)
+
+    def _targets(self, results: list[TargetResult], shared: list[Shared], names: list[str]) -> None:
+        once = estate.shared_tables(shared)
+        self._section("Targets")
+        for index, result in enumerate(results):
+            if result.skipped_reason:
+                continue
+            self.console.print()
+            self.console.print(self._summary_panel(result))
+            for module in result.modules:
+                for table in module.tables:
+                    others = once.get(estate.table_key(module.module, table))
+                    if others is None:
+                        self._table(table)
+                        continue
+                    line = Text(f"  {table.title}: ", style="grey70")
+                    line.append("same on " + ", ".join(names[i] for i in others if i != index))
+                    line.append(", shown under Shared infrastructure", style="grey62")
+                    self.console.print(line)
+            self._not_assessed(result)
 
     def sign_off(self, results: list[TargetResult]) -> None:
         counts: dict[Status, int] = {}

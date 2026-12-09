@@ -12,7 +12,9 @@ from rich.terminal_theme import TerminalTheme
 
 from probegoblin import __version__
 from probegoblin.core.config import Settings
-from probegoblin.core.models import ORDER, ModuleResult, Status, Table, TargetResult
+from probegoblin.core.models import ORDER, Finding, ModuleResult, Status, Table, TargetResult
+from probegoblin.output import estate
+from probegoblin.output.estate import Group, Shared
 from probegoblin.output.terminal import STATUS_STYLE
 
 SCHEMA = 1
@@ -175,34 +177,51 @@ def _table(table: Table, mask: Mask) -> str:
     )
 
 
-def _finding(finding, target_index: int, mask: Mask) -> str:
-    rows = [("URL", f'<span class="url">{_e(finding.affected_url, mask)}</span>')]
-    if finding.observed:
+def _rows(finding: Finding, attrs, mask: Mask) -> list[tuple[str, str]]:
+    rows = []
+    if "affected_url" in attrs:
+        rows.append(("URL", f'<span class="url">{_e(finding.affected_url, mask)}</span>'))
+    if "observed" in attrs and finding.observed:
         rows.append(("Observed", f"<pre>{_e(finding.observed, mask)}</pre>"))
-    if finding.expected:
+    if "expected" in attrs and finding.expected:
         rows.append(("Expected", _e(finding.expected, mask)))
-    rows.append(("Why", f'<div class="why">{_e(finding.why_it_matters, mask)}</div>'))
-    if finding.remediation:
+    if "why_it_matters" in attrs:
+        rows.append(("Why", f'<div class="why">{_e(finding.why_it_matters, mask)}</div>'))
+    if "remediation" in attrs and finding.remediation:
         rows.append(("Fix", _e(finding.remediation, mask)))
-    if finding.reproduce:
+    if "reproduce" in attrs and finding.reproduce:
         commands = "".join(
             f'<div class="cmd"><pre>{_e(cmd, mask)}</pre>'
             '<button type="button" class="copy" title="Copy">Copy</button></div>'
             for cmd in finding.reproduce
         )
         rows.append(("Reproduce", commands))
-    if finding.manual_steps:
+    if "manual_steps" in attrs and finding.manual_steps:
         steps = "".join(f"<li>{_e(step, mask)}</li>" for step in finding.manual_steps)
         rows.append(("Manual steps", f"<ol>{steps}</ol>"))
-    if finding.references:
+    if "references" in attrs and finding.references:
         links = "".join(
             f'<li><a href="{_e(ref, mask)}" rel="noreferrer">{_e(ref, mask)}</a></li>'
             for ref in finding.references
         )
         rows.append(("References", f"<ul>{links}</ul>"))
+    return rows
+
+
+def _dl(rows: list[tuple[str, str]]) -> str:
+    if not rows:
+        return ""
+    return "<dl>" + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in rows) + "</dl>"
+
+
+ALL_FIELDS = ("affected_url", *(attr for _, attr in estate.FIELDS))
+
+
+def _finding(finding, target_index: int, mask: Mask) -> str:
+    rows = _rows(finding, ALL_FIELDS, mask)
     body = "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in rows)
     finding_id = f'<span class="fid">{html.escape(finding.finding_id)}</span>'
-    search = html.escape(f"{finding.title} {finding.affected_url} {finding.finding_id}".lower())
+    search = _e(f"{finding.title} {finding.affected_url} {finding.finding_id}".lower(), mask)
     return (
         f'<details class="finding" data-status="{finding.status.value}" '
         f'data-module="{html.escape(finding.module)}" data-target="{target_index}" '
@@ -262,6 +281,116 @@ def _target(result: TargetResult, index: int, mask: Mask) -> str:
     )
 
 
+# Several targets: overview, each finding once, shared infrastructure
+
+
+def _matrix(results: list[TargetResult], groups: list[Group], names: list[str], mask: Mask) -> str:
+    columns = estate.scanned(results)
+    head = "".join(f"<th>{_e(names[i], mask)}</th>" for i in columns)
+    rows = []
+    for group in groups:
+        if group.status not in estate.MATRIX:
+            continue
+        cells = []
+        for index in columns:
+            status = group.status_on(index)
+            if status is None or status == Status.OK:
+                cells.append('<td class="dot">&middot;</td>')
+            else:
+                cells.append(
+                    f'<td><span class="cell s-{status.value}">{estate.SHORT[status]}</span></td>'
+                )
+        rows.append(
+            f'<tr><td class="fid">{html.escape(group.finding_id)}</td>'
+            f"<td>{_e(group.title, mask)}</td>{''.join(cells)}</tr>"
+        )
+    if not rows:
+        rows.append(f'<tr><td></td><td>nothing to report</td>{"<td></td>" * len(columns)}</tr>')
+    totals = []
+    found = [counts(results[i].modules) for i in columns]
+    for label, status in (
+        ("Manual checks", Status.MANUAL_CHECK),
+        ("Not assessed", Status.NOT_ASSESSED),
+    ):
+        values = "".join(f'<td class="dot">{c.get(status, 0)}</td>' for c in found)
+        totals.append(f'<tr class="group"><td></td><td class="na">{label}</td>{values}</tr>')
+    sent = "".join(f'<td class="dot">{results[i].requests_sent}</td>' for i in columns)
+    totals.append(f'<tr><td></td><td class="na">Requests sent</td>{sent}</tr>')
+    skipped = "".join(
+        f'<p class="na">Skipped {_e(names[i], mask)}: {_e(r.skipped_reason, mask)}</p>'
+        for i, r in enumerate(results)
+        if r.skipped_reason
+    )
+    return (
+        '<h2>Overview</h2><div class="table"><table class="matrix">'
+        f"<thead><tr><th>ID</th><th>Finding</th>{head}</tr></thead>"
+        f"<tbody>{''.join(rows)}{''.join(totals)}</tbody></table></div>{skipped}"
+    )
+
+
+def _group(group: Group, names: list[str], total: int, mask: Mask) -> str:
+    same, differ = estate.split_fields(group)
+    first = group.instances[0][1]
+    above = _dl(_rows(first, [a for a in same if a in estate.ABOVE], mask))
+    below = _dl(_rows(first, [a for a in same if a not in estate.ABOVE], mask))
+    blocks = []
+    for index, finding in group.instances:
+        badge = _badge(finding.status) if finding.status != group.status else ""
+        rows = _dl(_rows(finding, ["affected_url", *differ], mask))
+        blocks.append(f'<div class="instance"><h5>{_e(names[index], mask)}{badge}</h5>{rows}</div>')
+    spread = f"{len(group.targets)} of {total} targets"
+    if estate.identical(group):
+        spread += ", same result"
+    targets = " ".join(str(i) for i in group.targets)
+    search = " ".join(
+        [group.title, group.finding_id, *(names[i] for i in group.targets)]
+        + [f.affected_url for _, f in group.instances]
+    )
+    return (
+        f'<details class="finding group" data-status="{group.status.value}" '
+        f'data-module="{html.escape(group.module)}" data-targets="{targets}" '
+        f'data-search="{_e(search.lower(), mask)}">'
+        f'<summary>{_badge(group.status)}<span class="fid">{html.escape(group.finding_id)}</span>'
+        f'<span class="title">{_e(group.title, mask)}</span>'
+        f'<span class="spread">{spread}</span></summary>'
+        f"{above}{''.join(blocks)}{below}</details>"
+    )
+
+
+def _shared(shared: list[Shared], names: list[str], mask: Mask) -> str:
+    if not shared:
+        return ""
+    parts = ["<h2>Shared infrastructure</h2>"]
+    for item in shared:
+        facts = [("Targets", ", ".join(names[i] for i in item.targets)), *item.facts]
+        grid = "".join(f"<dt>{k}</dt><dd>{_e(v, mask)}</dd>" for k, v in facts)
+        tables = "".join(_table(table, mask) for _, table in item.tables)
+        parts.append(
+            f'<section class="shared"><h4>Shared by {len(item.targets)} targets</h4>'
+            f'<dl class="facts">{grid}</dl>{tables}</section>'
+        )
+    return "".join(parts)
+
+
+def _by_finding(results: list[TargetResult], mask: Mask) -> str:
+    groups, shared = estate.prepare(results)
+    names = estate.labels(results)
+    total = len(estate.scanned(results))
+    findings = "".join(_group(g, names, total, mask) for g in groups)
+    return (
+        f"{_matrix(results, groups, names, mask)}"
+        f"<h2>Findings across {total} targets</h2>{findings}"
+        f"{_shared(shared, names, mask)}"
+    )
+
+
+VIEWS = (
+    '<span class="views"><button type="button" class="view on" data-view="finding">'
+    'By finding</button><button type="button" class="view" data-view="target">'
+    "By target</button></span>"
+)
+
+
 def to_html(results: list[TargetResult], settings: Settings, mask: Mask) -> str:
     total: dict[Status, int] = {}
     for result in results:
@@ -283,6 +412,13 @@ def to_html(results: list[TargetResult], settings: Settings, mask: Mask) -> str:
     )
     scanned = sum(1 for r in results if not r.skipped_reason)
     body = "".join(_target(r, i, mask) for i, r in enumerate(results))
+    views = ""
+    if estate.is_estate(results):
+        views = VIEWS
+        body = (
+            f'<div id="view-finding">{_by_finding(results, mask)}</div>'
+            f'<div id="view-target" class="hidden">{body}</div>'
+        )
     return TEMPLATE.format(
         version=html.escape(__version__),
         generated=html.escape(datetime.now(UTC).strftime("%Y-%m-%d %H:%M")),
@@ -294,6 +430,7 @@ def to_html(results: list[TargetResult], settings: Settings, mask: Mask) -> str:
         target_options=target_options,
         module_options=module_options,
         body=body,
+        views=views,
     )
 
 
@@ -367,6 +504,23 @@ td {{ padding: 2px 10px; vertical-align: top; border-bottom: 1px solid #1b221d; 
 tr.group td {{ border-top: 1px solid #3a4a3d; }}
 .caption {{ color: #8a958c; font-size: 12px; margin: 4px 0 0; }}
 .hidden {{ display: none !important; }}
+.views {{ display: inline-flex; }}
+.view {{ border-radius: 0; }}
+.view:first-child {{ border-radius: 6px 0 0 6px; }}
+.view:last-child {{ border-radius: 0 6px 6px 0; border-left: 0; }}
+.view.on {{ background: #2c4a2f; border-color: #5ab83a; }}
+.spread {{ margin-left: auto; color: #8a958c; font-size: 12px; padding-left: 12px; }}
+.instance {{ margin: 2px 12px 8px; padding: 4px 0 0 10px; border-left: 2px solid #2c4a2f; }}
+.instance h5 {{ margin: 0 0 2px; font-size: 13px; color: #b6f07a; }}
+.instance h5 .badge {{ margin-left: 10px; }}
+.instance dl {{ padding: 2px 0 4px !important; }}
+table.matrix td, table.matrix th {{ text-align: center; }}
+table.matrix td:nth-child(2), table.matrix th:nth-child(2) {{ text-align: left; }}
+.cell {{ display: inline-block; min-width: 44px; padding: 0 6px; border-radius: 4px;
+  font-size: 11px; font-weight: 700; }}
+td.dot {{ color: #5c675e; }}
+section.shared {{ background: #121813; border: 1px solid #232c25; border-radius: 8px;
+  padding: 4px 12px 8px; margin: 8px 0; }}
 @media print {{
   .controls {{ display: none; }}
   body {{ background: #fff; color: #000; }}
@@ -385,6 +539,7 @@ tr.group td {{ border-top: 1px solid #3a4a3d; }}
 <select id="target"><option value="">All targets</option>{target_options}</select>
 <select id="module"><option value="">All modules</option>{module_options}</select>
 <input id="search" type="search" placeholder="Search titles and URLs">
+{views}
 <button type="button" id="expand">Expand all</button>
 <button type="button" id="collapse">Collapse all</button>
 </div>
@@ -398,11 +553,13 @@ tr.group td {{ border-top: 1px solid #3a4a3d; }}
   const apply = () => {{
     const shown = new Set(all('.toggle input:checked').map((i) => i.value));
     const target = $('#target').value;
+    const inTarget = (d) => !target
+      || (d.dataset.targets || d.dataset.target || '').split(' ').includes(target);
     const module = $('#module').value;
     const text = $('#search').value.trim().toLowerCase();
     all('details.finding').forEach((d) => {{
       const ok = shown.has(d.dataset.status)
-        && (!target || d.dataset.target === target)
+        && inTarget(d)
         && (!module || d.dataset.module === module)
         && (!text || d.dataset.search.includes(text));
       d.classList.toggle('hidden', !ok);
@@ -416,6 +573,11 @@ tr.group td {{ border-top: 1px solid #3a4a3d; }}
       s.classList.toggle('hidden', !!target && s.dataset.target !== target);
     }});
   }};
+  all('button.view').forEach((b) => b.addEventListener('click', () => {{
+    all('button.view').forEach((o) => o.classList.toggle('on', o === b));
+    $('#view-finding').classList.toggle('hidden', b.dataset.view !== 'finding');
+    $('#view-target').classList.toggle('hidden', b.dataset.view !== 'target');
+  }}));
   all('.toggle input').forEach((i) => i.addEventListener('change', apply));
   ['#target', '#module'].forEach((s) => $(s).addEventListener('change', apply));
   $('#search').addEventListener('input', apply);

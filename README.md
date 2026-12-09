@@ -129,14 +129,29 @@ probegoblin scan -f targets.txt --login /portal/signin --login https://app2.exam
 probegoblin scan -f targets.txt --save results.txt --json results.json --html report.html
 ```
 
-- `--save`: the terminal output as plain text.
+- `--save`: the terminal output as plain text, in the same layout as the terminal.
 - `--html`: open `report.html` in any browser. It works offline and can be attached as it is.
     - Tick or untick levels at the top to show or hide them. OK is hidden until ticked.
     - Pick a target or module from the lists, or type in the search box to filter by title, URL or finding ID.
     - Click a finding to open it. Expand all and Collapse all work on what is shown.
     - Copy next to each reproduce command copies it to the clipboard.
+    - With several targets it opens on **By finding** (overview grid, each finding once with its targets, shared infrastructure). **By target** switches to one section per target. The level, target, module and search filters work in both.
 - `--json`: for scripts and other tools. Top level: `tool`, `version`, `schema`, `generated`, `targets`. Each target has its summary, `counts` per level and `modules`, each with `findings` and `tables`. Each finding has `finding_id`, `title`, `status`, `affected_url`, `observed`, `why_it_matters`, `remediation`, `reproduce`, `manual_steps` and `references`.
 - Cookie and header values given with `--cookie` and `--header` are shown as `<masked>` in all three.
+
+### Several targets
+
+```bash
+probegoblin scan -f targets.txt
+```
+
+- With two or more targets scanned, the output reads as one assessment rather than one run per target:
+    - **Overview**: a grid of findings down the side and targets across the top, each cell coloured by severity, `·` where a target does not have it. Manual checks, not assessed and requests sent are counted per target under it. Skipped targets are listed below it. On a narrow terminal the columns are numbered with a key above.
+    - **Findings across N targets**: each finding once, worst first and then most widespread, with "2 of 3 targets" next to the title ("same result" when every target showed the same thing). Under it, each affected target with its URL and anything that differs for it, such as Observed and its own reproduce commands. What is the same everywhere, such as Why and Fix, is shown once. A target where the finding was raised at a different level shows that level next to its name.
+    - **Shared infrastructure**: targets that share an IP, a TLS summary or an identical table (for example the testssl results) are grouped in one panel, with WAF and tech added when those match too. A shared table is printed once there.
+    - **Targets**: each target's summary panel, its own tables, and what was not assessed.
+- Finding IDs are numbered across the whole run, so `HDR-002` is the same finding on every target. The JSON and HTML use the same IDs.
+- One target, or one left after the others were skipped, keeps the per-target layout.
 
 ### Options
 
@@ -191,7 +206,7 @@ probegoblin scan -f targets.txt --save results.txt --json results.json --html re
     - `OBSERVATION`: worth knowing, not a problem by itself (fingerprints, WAF identified, endpoints seen).
     - `OK`: check passed. Collapsed to a count unless `--verbose`.
     - `NOT ASSESSED`: could not run, with the reason.
-- Finding IDs are numbered in that order, so the lowest IDs in each module are the worst.
+- Finding IDs are numbered in that order, so the lowest IDs in each module are the worst. With several targets they are numbered across the run (see Several targets).
 - Every finding rated LOW or worse, and every manual check, has a reproduce entry that is safe to run as is (GET, HEAD or OPTIONS to the same host, supplied cookies as placeholders), or a local PoC for clickjacking.
 - Some levels depend on what was seen, for example a cookie problem is LOW on the session cookie and INFO on any other. Each finding's "Why it matters" says why when it is not obvious.
 - TLS findings show testssl's own rating next to the level raised here.
