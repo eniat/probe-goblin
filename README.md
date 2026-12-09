@@ -91,6 +91,53 @@ probegoblin scan https://example.com --login /portal/signin --proxy http://127.0
 probegoblin scan -f targets.txt --json results.json --html report.html
 ```
 
+### Run through Burp
+
+1. In Burp, turn interception off (Proxy > Intercept), so requests are not held.
+2. Check the proxy listener address, `127.0.0.1:8080` by default (Proxy > Proxy settings).
+3. Run the scan with `--proxy`:
+
+```bash
+probegoblin scan https://example.com --proxy http://127.0.0.1:8080
+```
+
+- Every ProbeGoblin request, the browser stage, wafw00f and whatweb then show in Burp's HTTP history, ready to send to Repeater.
+- testssl does not go through Burp, so the TLS results are the server's, not Burp's certificate.
+- If nothing is listening on that address, the scan stops at pre-flight before anything is sent.
+- `--ip` cannot be used with `--proxy`. To test a specific IP through Burp, add the hostname and IP under Settings > Network > Connections > Hostname resolution overrides, then run without `--ip`.
+
+### Login page at an unusual path
+
+ProbeGoblin looks for login pages at common paths such as `/login` and `/signin`. If the application uses another path, give it with `--login`:
+
+```bash
+probegoblin scan https://example.com --login /portal/signin
+```
+
+- Repeat `--login` for several pages.
+- A path (starting with `/`) is used on every target. A full URL is only used on the target with the same host:
+
+```bash
+probegoblin scan -f targets.txt --login /portal/signin --login https://app2.example.com/sso/start
+```
+
+- The page is then checked as a login page by every module (cookies, caching, clickjacking, remember me) and loaded first in the browser stage.
+
+### Reports
+
+```bash
+probegoblin scan -f targets.txt --save results.txt --json results.json --html report.html
+```
+
+- `--save`: the terminal output as plain text.
+- `--html`: open `report.html` in any browser. It works offline and can be attached as it is.
+    - Tick or untick levels at the top to show or hide them. OK is hidden until ticked.
+    - Pick a target or module from the lists, or type in the search box to filter by title, URL or finding ID.
+    - Click a finding to open it. Expand all and Collapse all work on what is shown.
+    - Copy next to each reproduce command copies it to the clipboard.
+- `--json`: for scripts and other tools. Top level: `tool`, `version`, `schema`, `generated`, `targets`. Each target has its summary, `counts` per level and `modules`, each with `findings` and `tables`. Each finding has `finding_id`, `title`, `status`, `affected_url`, `observed`, `why_it_matters`, `remediation`, `reproduce`, `manual_steps` and `references`.
+- Cookie and header values given with `--cookie` and `--header` are shown as `<masked>` in all three.
+
 ### Options
 
 - `-f, --file`: one URL per line; blank lines and `#` comments ignored; targets run one after another.
