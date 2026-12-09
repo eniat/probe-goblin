@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import respx
 
 from probegoblin.core.discovery import Discovery, tag_page
@@ -194,3 +196,20 @@ def test_login_option_pages_are_login_pages():
     store = discover(fast_settings(login=["/portal/enter"]))
     assert portal.called
     assert store.pages[f"{TARGET}portal/enter"].tags == {"login"}
+
+
+@respx.mock
+def test_request_cap_holds_when_requests_wait_for_the_rate_limit():
+    # Slow rate: requests queue in the limiter, so every queued one must already hold a slot.
+    respx.route(host="app.example.com").respond(404)
+    settings = fast_settings(max_requests=5, rate=50)
+
+    async def go():
+        async with SafeClient(settings, Scope.from_url(TARGET)) as client:
+            store = await Discovery(client, settings, TARGET).run()
+            await asyncio.sleep(0.3)  # nothing queued may still go out after discovery
+            return store, client.sent
+
+    store, sent = run(go())
+    assert store.limit_reason == "request cap reached"
+    assert len(respx.calls) == sent <= 5

@@ -292,11 +292,17 @@ class SafeClient:
         for attempt in range(MAX_RETRIES + 1):
             if self.stopped:
                 raise TargetBlockedError("stopped after repeated blocking responses")
-            if self.sent >= self.settings.max_requests:
-                raise RequestCapReachedError("request cap reached")
             async with self.semaphore:
-                await self.limiter.wait()
+                # Check and count together, before waiting for the rate limiter: a request
+                # queued there already holds its place under the cap.
+                if self.sent >= self.settings.max_requests:
+                    raise RequestCapReachedError("request cap reached")
                 self.sent += 1
+                try:
+                    await self.limiter.wait()
+                except asyncio.CancelledError:
+                    self.sent -= 1  # never sent
+                    raise
                 try:
                     response, body, truncated = await self._stream(
                         method, url, headers, limit, omit_auth

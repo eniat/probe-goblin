@@ -181,7 +181,16 @@ class Discovery:
         return page
 
     async def gather(self, urls: list[tuple[str, str]], **kwargs) -> list[Page | None]:
-        return list(await asyncio.gather(*(self.get(u, s, **kwargs) for u, s in urls)))
+        """Fetch together. If one stops the scan (request cap, blocking), the rest are
+        cancelled rather than left to send after discovery has ended."""
+        tasks = [asyncio.ensure_future(self.get(u, s, **kwargs)) for u, s in urls]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def run(self) -> PageStore:
         try:
