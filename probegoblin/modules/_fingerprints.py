@@ -371,19 +371,19 @@ def match(ev: Evidence) -> tuple[list[Detection], bool]:
     queue = list(detections)
     while queue:
         name = queue.pop()
-        fp = by_name.get(name)
-        if fp is None:
+        implier = by_name.get(name)
+        if implier is None:
             continue
-        for implied, confidence in fp.implies:
+        for implied, confidence in implier.implies:
             if implied not in detections and implied in by_name and confidence >= 50:
                 detections[implied] = Detection(implied, confidence=confidence, implied_by=name)
                 queue.append(implied)
 
     for name in list(detections):
-        fp = by_name.get(name)
-        if fp is None:
+        excluder = by_name.get(name)
+        if excluder is None:
             continue
-        for excluded in fp.excludes:
+        for excluded in excluder.excludes:
             detections.pop(excluded, None)
 
     present_cats = {c for n in detections for c in by_name[n].categories if n in by_name}

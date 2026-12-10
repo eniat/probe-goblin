@@ -53,7 +53,7 @@ class IPGoblin(Goblin):
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
-        landing = ctx.store.landing
+        landing = ctx.landing
         rows = []
         for ip in ctx.ips[:MAX_IPS]:
             for scheme in ("http", "https"):

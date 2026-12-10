@@ -1,0 +1,48 @@
+name: Release
+
+# Push a version tag (git tag -a v0.2.0 -m "ProbeGoblin 0.2.0" && git push origin v0.2.0) to
+# publish a GitHub release with the built package and that version's CHANGELOG section.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the tag matches the package version
+        run: |
+          version=$(python -c "import re; print(re.search(r'__version__ = \"(.+)\"', open('probegoblin/__init__.py').read()).group(1))")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - name: Test
+        run: |
+          pip install -e ".[dev]"
+          python -m playwright install --with-deps chromium
+          ruff check probegoblin tests
+          black --check probegoblin tests
+          mypy
+          pytest -q
+      - name: Build
+        run: |
+          pip install build
+          python -m build
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" {found=1; next}
+            found && /^## \[/ {exit}
+            found {print}
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "No CHANGELOG.md section for $version"; exit 1; }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "ProbeGoblin ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

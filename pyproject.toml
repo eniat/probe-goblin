@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "probegoblin"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Poking around where it matters. Safe first-pass checks for authorised web application tests."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -30,13 +30,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "respx>=0.21", "ruff>=0.5", "black>=24"]
+dev = ["pytest>=8", "respx>=0.21", "ruff>=0.5", "black>=24", "mypy>=1.10", "types-PyYAML"]
 
 [project.urls]
 Homepage = "https://github.com/eniat/probe-goblin"
 
 [project.scripts]
 probegoblin = "probegoblin.cli:main"
+
+[tool.hatch.version]
+path = "probegoblin/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["probegoblin"]
@@ -64,3 +67,7 @@ extend-immutable-calls = ["typer.Argument", "typer.Option"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["probegoblin"]

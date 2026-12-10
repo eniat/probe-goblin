@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to ProbeGoblin are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-10
+
+First release.
+
+### Scanning
+
+- Nineteen Goblins: technology fingerprinting, security headers, cookies, clickjacking (confirmed by framing in Chromium), caching, compression and BREACH, CORS, redirects and mixed content, Host header reflection, disclosure and admin interfaces, robots and sitemaps, API documentation and GraphQL, secrets and leaks, JavaScript libraries, HTTP methods, direct IP access, header grade, TLS (testssl.sh) and WAF (wafw00f).
+- Safe by design: `GET`, `HEAD` and `OPTIONS` only, same host only, no crawling, no forms, action-like URLs never requested, a per-target request cap and a pre-flight summary before anything is sent.
+- Browser stage in Chromium for runtime JavaScript, script-built pages, cookies set by script and mixed content.
+- `--proxy` sends Python requests, the browser, wafw00f and whatweb through Burp or another proxy. Pre-flight explains an unreachable proxy, including WSL2 and VirtualBox, VMware or Hyper-V VMs with Burp on the Windows host.
+- `--login` adds a login page at an unusual path, as a path for every target or a full URL for one.
+
+### Findings
+
+- Every finding has a severity (CRITICAL, HIGH, MEDIUM, LOW, INFO) or a status (MANUAL CHECK, OBSERVATION, OK, NOT ASSESSED), the evidence, why it matters, the fix and a reproduce command that is safe to run.
+- Header grade per target, scored like Mozilla's HTTP Observatory (A+ to F).
+- Passive checks common in UK web application reports: password fields that allow autocomplete, session tokens in URLs, Basic or Digest authentication over plain HTTP, insufficient site isolation against Spectre (COOP, COEP, CORP).
+- JavaScript libraries are checked a second time before they are reported. A version nothing confirms becomes a MANUAL CHECK, and the reproduce command greps for exactly the text that matched.
+- CVEs from OSV, with npm, endoflife.date, EPSS and CISA KEV, plus GitHub Advisories and Snyk when keys are set. When no online source answers, CVEs come from the bundled RetireJS data, labelled `RetireJS (offline)`. A failed lookup is never shown as a clean result.
+
+### Output
+
+- Terminal report with a per-target summary, and for several targets one assessment: an overview grid, each finding once with the targets it affects, and shared infrastructure.
+- `--save` (text), `--json` and `--html`. The HTML report works offline, filters by level, target, module and text, switches between By finding and By target, and carries a Content-Security-Policy that allows only its own script.
+- Supplied cookie and header values are masked in every output; secrets found in responses show only their first 4 characters.
+
+### Project
+
+- GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
+- Releases are built from version tags by the release workflow.
+
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/eniat/probe-goblin/releases/tag/v0.1.0

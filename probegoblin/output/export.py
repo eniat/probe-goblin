@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
 from collections.abc import Callable
@@ -18,6 +20,19 @@ from probegoblin.output.estate import Group, Shared
 from probegoblin.output.terminal import STATUS_STYLE
 
 SCHEMA = 1
+
+
+def _csp() -> str:
+    """Defence in depth: the report shows text taken from the target, so even if escaping
+    ever slipped, nothing but the report's own script could run. Styles stay inline (cells
+    carry their terminal colours as style attributes)."""
+    digest = base64.b64encode(hashlib.sha256(SCRIPT.encode("utf-8")).digest()).decode()
+    return (
+        f"default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'"
+    )
+
+
 Mask = Callable[[str | None], str]
 
 
@@ -258,6 +273,7 @@ def _target(result: TargetResult, index: int, mask: Mask) -> str:
         ("Technology", ", ".join(result.tech_summary)),
         ("WAF", result.waf_summary or ""),
         ("TLS", result.tls_summary or ""),
+        ("Header grade", result.grade or ""),
         (
             "Sent",
             f"{result.requests_sent} requests, {result.pages_browsed} browser loads, "
@@ -316,6 +332,12 @@ def _matrix(results: list[TargetResult], groups: list[Group], names: list[str], 
         totals.append(f'<tr class="group"><td></td><td class="na">{label}</td>{values}</tr>')
     sent = "".join(f'<td class="dot">{results[i].requests_sent}</td>' for i in columns)
     totals.append(f'<tr><td></td><td class="na">Requests sent</td>{sent}</tr>')
+    if any(results[i].grade for i in columns):
+        grades = "".join(
+            f'<td class="grade">{html.escape((results[i].grade or "-").split(" ")[0])}</td>'
+            for i in columns
+        )
+        totals.append(f'<tr><td></td><td class="na">Header grade</td>{grades}</tr>')
     skipped = "".join(
         f'<p class="na">Skipped {_e(names[i], mask)}: {_e(r.skipped_reason, mask)}</p>'
         for i, r in enumerate(results)
@@ -431,6 +453,8 @@ def to_html(results: list[TargetResult], settings: Settings, mask: Mask) -> str:
         module_options=module_options,
         body=body,
         views=views,
+        script=SCRIPT,
+        csp=CSP,
     )
 
 
@@ -441,6 +465,7 @@ TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="generator" content="ProbeGoblin {version}">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
 <title>ProbeGoblin report</title>
 <style>
 :root {{ color-scheme: dark; }}
@@ -519,6 +544,7 @@ table.matrix td:nth-child(2), table.matrix th:nth-child(2) {{ text-align: left; 
 .cell {{ display: inline-block; min-width: 44px; padding: 0 6px; border-radius: 4px;
   font-size: 11px; font-weight: 700; }}
 td.dot {{ color: #5c675e; }}
+td.grade {{ font-weight: 700; color: #b6f07a; }}
 section.shared {{ background: #121813; border: 1px solid #232c25; border-radius: 8px;
   padding: 4px 12px 8px; margin: 8px 0; }}
 @media print {{
@@ -546,59 +572,63 @@ section.shared {{ background: #121813; border: 1px solid #232c25; border-radius:
 <main>
 {body}
 </main>
-<script>
-(() => {{
+<script>{script}</script>
+</body>
+</html>
+"""
+
+# The report's only script. Kept apart from TEMPLATE so its hash can go in the page's CSP.
+SCRIPT = """
+(() => {
   const $ = (s) => document.querySelector(s);
   const all = (s) => Array.from(document.querySelectorAll(s));
-  const apply = () => {{
+  const apply = () => {
     const shown = new Set(all('.toggle input:checked').map((i) => i.value));
     const target = $('#target').value;
     const inTarget = (d) => !target
       || (d.dataset.targets || d.dataset.target || '').split(' ').includes(target);
     const module = $('#module').value;
     const text = $('#search').value.trim().toLowerCase();
-    all('details.finding').forEach((d) => {{
+    all('details.finding').forEach((d) => {
       const ok = shown.has(d.dataset.status)
         && inTarget(d)
         && (!module || d.dataset.module === module)
         && (!text || d.dataset.search.includes(text));
       d.classList.toggle('hidden', !ok);
-    }});
-    all('section.module').forEach((s) => {{
+    });
+    all('section.module').forEach((s) => {
       const ok = (!target || s.dataset.target === target)
         && (!module || s.dataset.module === module);
       s.classList.toggle('hidden', !ok);
-    }});
-    all('section.target').forEach((s) => {{
+    });
+    all('section.target').forEach((s) => {
       s.classList.toggle('hidden', !!target && s.dataset.target !== target);
-    }});
-  }};
-  all('button.view').forEach((b) => b.addEventListener('click', () => {{
+    });
+  };
+  all('button.view').forEach((b) => b.addEventListener('click', () => {
     all('button.view').forEach((o) => o.classList.toggle('on', o === b));
     $('#view-finding').classList.toggle('hidden', b.dataset.view !== 'finding');
     $('#view-target').classList.toggle('hidden', b.dataset.view !== 'target');
-  }}));
+  }));
   all('.toggle input').forEach((i) => i.addEventListener('change', apply));
   ['#target', '#module'].forEach((s) => $(s).addEventListener('change', apply));
   $('#search').addEventListener('input', apply);
   const openAll = (open) => all('details.finding:not(.hidden)').forEach((d) => (d.open = open));
   $('#expand').addEventListener('click', () => openAll(true));
   $('#collapse').addEventListener('click', () => openAll(false));
-  const copy = (text) => {{
+  const copy = (text) => {
     if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
     const area = document.createElement('textarea');
     area.value = text; document.body.appendChild(area); area.select();
     document.execCommand('copy'); area.remove();
     return Promise.resolve();
-  }};
-  all('button.copy').forEach((b) => b.addEventListener('click', () => {{
-    copy(b.previousElementSibling.textContent).then(() => {{
+  };
+  all('button.copy').forEach((b) => b.addEventListener('click', () => {
+    copy(b.previousElementSibling.textContent).then(() => {
       b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1200);
-    }});
-  }}));
+    });
+  }));
   apply();
-}})();
-</script>
-</body>
-</html>
+})();
 """
+CSP = _csp()

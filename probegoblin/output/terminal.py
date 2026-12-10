@@ -54,6 +54,14 @@ PLURAL = {
     Status.OK: ("ok", "ok"),
     Status.NOT_ASSESSED: ("not assessed", "not assessed"),
 }
+# Header grade colours, by letter: green for A, yellow to red below.
+GRADE_STYLE = {
+    "A": "bold green3",
+    "B": "bold yellow3",
+    "C": "bold dark_orange",
+    "D": "bold red3",
+    "F": "bold dark_red",
+}
 ALL_FIELDS = ("affected_url", *(attr for _, attr in estate.FIELDS))
 COUNT_STYLE = {
     Status.CRITICAL: "bold dark_red",
@@ -218,6 +226,8 @@ class Renderer:
             grid.add_row("Tech", Text("not assessed in this run", "grey50"))
         grid.add_row("WAF", result.waf_summary or Text("not assessed in this run", "grey50"))
         grid.add_row("TLS", result.tls_summary or Text("not assessed in this run", "grey50"))
+        if result.grade:
+            grid.add_row("Grade", Text(result.grade, style=GRADE_STYLE.get(result.grade[0], "")))
         minutes, seconds = divmod(int(result.duration), 60)
         grid.add_row(
             "Requests",
@@ -433,6 +443,18 @@ class Renderer:
             Text("Requests sent", style="grey62"),
             *(Text(str(results[i].requests_sent), style="grey62") for i in columns),
         )
+        if any(results[i].grade for i in columns):
+            table.add_row(
+                "",
+                Text("Header grade", style="grey62"),
+                *(
+                    Text(
+                        (results[i].grade or "-").split(" ")[0],
+                        style=GRADE_STYLE.get((results[i].grade or " ")[0], "grey62"),
+                    )
+                    for i in columns
+                ),
+            )
         self.console.print(Padding(table, (1, 0, 0, 2)))
         for index, result in enumerate(results):
             if result.skipped_reason:

@@ -166,7 +166,7 @@ class CacheGoblin(Goblin):
             )
         elif not cc:
             heuristic = page.header("last-modified") or page.header("expires")
-            if page.header("pragma") and "no-cache" in page.header("pragma").lower():
+            if "no-cache" in (page.header("pragma") or "").lower():
                 add(
                     Status.INFO,
                     "Only Pragma: no-cache set",

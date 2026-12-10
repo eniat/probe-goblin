@@ -10,7 +10,7 @@ from probegoblin.core.context import TargetContext
 from probegoblin.core.findings import merge_across_pages
 from probegoblin.core.htmlparse import ACTIVE
 from probegoblin.core.http_client import PURPOSE_HTTP_CHECK
-from probegoblin.core.models import Finding, ModuleResult, Status
+from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
 REDIRECT_PARAMS = {
@@ -39,7 +39,10 @@ class RedirectGoblin(Goblin):
     prefix = "RED"
     order = 80
     uses_browser = True
-    description = "HTTP to HTTPS redirect, downgrades, chains, mixed content, redirect parameters"
+    description = (
+        "HTTP to HTTPS redirect, downgrades, chains, mixed content, redirect parameters, "
+        "Basic or Digest auth over HTTP"
+    )
 
     def estimate_requests(self, settings) -> int:
         return 1 + settings.max_redirects
@@ -47,6 +50,7 @@ class RedirectGoblin(Goblin):
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
         result.findings.extend(await self._https_enforcement(ctx))
+        result.findings.extend(self._cleartext_auth(ctx))
         result.findings.extend(self._downgrades(ctx))
         result.findings.extend(self._chains(ctx))
         result.findings.extend(merge_across_pages(self._mixed_content(ctx)))
@@ -62,6 +66,63 @@ class RedirectGoblin(Goblin):
         else:
             result.findings.extend(self._browser_mixed(ctx))
         return result
+
+    def _cleartext_auth(self, ctx: TargetContext) -> list[Finding]:
+        """HTTP authentication challenges on plain HTTP: the browser would send the password
+        in the clear (Basic) or as a crackable hash (Digest)."""
+        responses: list[tuple[str, str]] = []  # (url, WWW-Authenticate)
+        pages = list(ctx.store.all_pages())
+        if isinstance(ctx.summary.get("http_check"), Page):
+            pages.append(ctx.summary["http_check"])
+        for page in pages:
+            for url, code, values in [
+                (page.final_url or page.url, page.status, page.header_all("www-authenticate"))
+            ] + [(h.url, h.status, h.header_all("www-authenticate")) for h in page.chain]:
+                if code == 401 and url.startswith("http://"):
+                    responses += [(url, v) for v in values]
+        found: dict[str, list[str]] = {}
+        for url, value in responses:
+            scheme = value.strip().split(" ", 1)[0].lower()
+            if scheme in ("basic", "digest") and url not in found.setdefault(scheme, []):
+                found[scheme].append(url)
+        out = []
+        for scheme, status, why in (
+            (
+                "basic",
+                Status.HIGH,
+                "Basic authentication sends the username and password, only base64 encoded, "
+                "with every request. Over plain HTTP anyone on the network path can read them.",
+            ),
+            (
+                "digest",
+                Status.MEDIUM,
+                "Digest authentication sends a hash of the password that can be captured over "
+                "plain HTTP and cracked offline, and the connection itself is not protected.",
+            ),
+        ):
+            urls = found.get(scheme)
+            if not urls:
+                continue
+            out.append(
+                self.finding(
+                    title=f"{scheme.title()} authentication over unencrypted HTTP",
+                    status=status,
+                    affected_url=urls[0],
+                    observed="401 with WWW-Authenticate: "
+                    + scheme.title()
+                    + " on "
+                    + ", ".join(urls[:5])
+                    + (f" and {len(urls) - 5} more" if len(urls) > 5 else ""),
+                    expected="Authentication only over HTTPS",
+                    why_it_matters=why,
+                    remediation=(
+                        "Serve the protected area only over HTTPS and redirect HTTP to HTTPS "
+                        "before any authentication challenge."
+                    ),
+                    reproduce=[ctx.curl(urls[0], "-sI") + " | grep -i '^www-authenticate'"],
+                )
+            )
+        return out
 
     def _browser_mixed(self, ctx: TargetContext) -> list[Finding]:
         active: dict[str, list[str]] = {}
@@ -142,6 +203,7 @@ class RedirectGoblin(Goblin):
             ]
         url = f"http://{ctx.host}/"
         page = await ctx.fetch(url, self.name, purpose=PURPOSE_HTTP_CHECK)
+        ctx.summary["http_check"] = page  # reused by GradeGoblin's redirection test
         reproduce = [ctx.curl(url, "-sI")]
         if page.status is None:
             return [

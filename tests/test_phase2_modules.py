@@ -194,6 +194,27 @@ def test_http_redirects_permanently_to_https():
 
 
 @respx.mock
+def test_basic_authentication_over_http_is_high():
+    respx.get("http://app.example.com/").respond(
+        401, headers={"WWW-Authenticate": 'Basic realm="admin"'}
+    )
+    result = run(RedirectGoblin().run(make_ctx([make_page(TARGET, source="landing")])))
+    assert "Basic authentication over unencrypted HTTP" in titles(result, Status.HIGH)
+
+
+def test_digest_authentication_over_http_is_medium():
+    site = "http://app.example.com/"
+    challenge = make_page(
+        f"{site}private/",
+        status=401,
+        headers=[("WWW-Authenticate", 'Digest realm="x", nonce="abc"')],
+    )
+    ctx = make_ctx([make_page(site, source="landing"), challenge], target=site)
+    result = run(RedirectGoblin().run(ctx))
+    assert "Digest authentication over unencrypted HTTP" in titles(result, Status.MEDIUM)
+
+
+@respx.mock
 def test_http_served_without_redirect():
     respx.get("http://app.example.com/").respond(200, html="<title>Home</title>")
     result = run(RedirectGoblin().run(make_ctx([make_page(TARGET, source="landing")])))

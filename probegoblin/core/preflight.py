@@ -111,7 +111,7 @@ async def resolve(host: str, port: int) -> list[str]:
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips: list[str] = []
     for info in infos:
-        ip = info[4][0]
+        ip = str(info[4][0])
         if ip not in ips:
             ips.append(ip)
     return ips
@@ -120,8 +120,8 @@ async def resolve(host: str, port: int) -> list[str]:
 async def plan_target(raw: str, pinned_ip: str | None = None, proxied: bool = False) -> TargetPlan:
     plan = TargetPlan(raw=raw, pinned_ip=pinned_ip)
     url, error = validate_target(raw)
-    if error:
-        plan.error = error
+    if error or url is None:
+        plan.error = error or "invalid target"
         return plan
     parsed = httpx.URL(url)
     plan.url, plan.host, plan.scheme, plan.port = url, parsed.host, parsed.scheme, url_port(parsed)

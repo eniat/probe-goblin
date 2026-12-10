@@ -48,7 +48,7 @@ class HostGoblin(Goblin):
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
-        url = ctx.store.landing.url
+        url = ctx.landing.url
         for header in ("Host", "X-Forwarded-Host"):
             page = await ctx.fetch(url, self.name, headers={header: CANARY}, follow_redirects=False)
             result.findings.append(self._assess(ctx, url, header, page))

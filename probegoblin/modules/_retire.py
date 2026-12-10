@@ -72,7 +72,7 @@ class Rule:
     library: str
     npm: str | None
     kind: str
-    regex: re.Pattern | None
+    regex: re.Pattern
     replacement: str | None = None
 
 
@@ -159,7 +159,7 @@ def scan_content(url: str, text: str, raw: bytes | None = None) -> list[StaticHi
         elif rule.kind == "filecontentreplace":
             match = rule.regex.search(sample)
             if match:
-                version = match.expand(rule.replacement.replace("$", "\\"))
+                version = match.expand((rule.replacement or "").replace("$", "\\"))
                 hits.append(
                     StaticHit(
                         rule.library,

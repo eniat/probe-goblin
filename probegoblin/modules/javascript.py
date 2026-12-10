@@ -433,7 +433,7 @@ class JSGoblin(Goblin):
             record = intel.libraries.get((lib.npm, version)) if lib.npm else None
             vulns = record.vulns if record else []
             eol = record.eol if record else None
-            outdated = bool(latest) and (versions.compare(version, latest) or 0) < 0
+            outdated = latest is not None and (versions.compare(version, latest) or 0) < 0
             statuses = []
             if outdated:
                 statuses.append("Outdated")
@@ -568,11 +568,7 @@ class JSGoblin(Goblin):
             if len(vulns) > MAX_CVES_SHOWN:
                 lines.append(f"and {len(vulns) - MAX_CVES_SHOWN} more")
             fixes = [v.fixed for v in vulns if v.fixed]
-            target = (
-                max(fixes, key=lambda f: versions.parse(f) or versions.parse("0"))
-                if fixes
-                else None
-            )
+            target = max(fixes, key=versions.sort_key) if fixes else None
             level = vuln_level(vulns)
             why = (
                 "The detected version is inside the published affected range. Whether "

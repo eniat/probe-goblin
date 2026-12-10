@@ -270,9 +270,9 @@ class Discovery:
             if fetched >= MAX_CHILD_SITEMAPS:
                 break
             fetched += 1
-            page = await self.get(url, "sitemap")
-            if page and page.ok and not page.is_html:
-                store.sitemaps.append(page)
+            sitemap = await self.get(url, "sitemap")
+            if sitemap and sitemap.ok and not sitemap.is_html:
+                store.sitemaps.append(sitemap)
         for page in store.sitemaps:
             store.sitemap_entries.extend(self._sitemap_locs(page, index_only=False))
 
@@ -371,27 +371,31 @@ class Discovery:
         store.js_wanted = len(wanted)
         wanted = wanted[: self.settings.max_js_files]
         pages = await self.gather(
-            [(url, "js") for url in wanted], max_bytes=self.settings.max_js_bytes
+            [(script, "js") for script in wanted], max_bytes=self.settings.max_js_bytes
         )
         licenses: list[str] = []
-        for url, page in zip(wanted, pages, strict=True):
-            if page is None or not page.ok:
-                status = page.status if page is not None else None
-                store.js_failed.append(f"{url} ({status or 'no response'})")
+        for script, got in zip(wanted, pages, strict=True):
+            if got is None or not got.ok:
+                status = got.status if got is not None else None
+                store.js_failed.append(f"{script} ({status or 'no response'})")
                 continue
-            if page.is_html:
+            if got.is_html:
                 # A login redirect or an app's catch-all page, not the script it names.
-                store.js_failed.append(f"{url} (returned HTML, not a script)")
+                store.js_failed.append(f"{script} (returned HTML, not a script)")
                 continue
-            store.js.append(page)
-            for ref in source_maps_in(page.text):
-                url = self.absolute(ref, page.final_url)
-                if url is not None and str(url) not in store.source_maps:
-                    store.source_maps.append(str(url))
-            for ref in LICENSE_REF.findall(page.text[-4096:] + page.text[:4096]):
-                url = self.absolute(ref, page.final_url)
-                if url is not None and self.same_host(url) and str(url) not in licenses:
-                    licenses.append(str(url))
+            store.js.append(got)
+            for ref in source_maps_in(got.text):
+                found_url = self.absolute(ref, got.final_url)
+                if found_url is not None and str(found_url) not in store.source_maps:
+                    store.source_maps.append(str(found_url))
+            for ref in LICENSE_REF.findall(got.text[-4096:] + got.text[:4096]):
+                found_url = self.absolute(ref, got.final_url)
+                if (
+                    found_url is not None
+                    and self.same_host(found_url)
+                    and str(found_url) not in licenses
+                ):
+                    licenses.append(str(found_url))
         found = await self.gather(
             [(url, "js_license") for url in licenses[:MAX_LICENSE_FILES]],
             max_bytes=self.settings.max_js_bytes,

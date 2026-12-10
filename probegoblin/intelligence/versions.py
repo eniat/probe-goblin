@@ -46,7 +46,8 @@ def in_osv_range(version: str, events: list[dict]) -> bool:
     for event in events:
         if "introduced" in event:
             start = event["introduced"]
-            if start == "0" or (parse(start) is not None and v >= parse(start)):
+            begins = parse(start)
+            if start == "0" or (begins is not None and v >= begins):
                 affected = True
         elif "fixed" in event:
             fixed = parse(event["fixed"])
@@ -99,3 +100,8 @@ def in_nvd_range(version: str, match: dict) -> bool:
     parts = match.get("criteria", "").split(":")
     exact = parts[5] if len(parts) > 5 else "*"
     return exact not in ("*", "-") and parse(exact) == v
+
+
+def sort_key(value: str) -> semver.Version:
+    """For sorting version strings: unparseable ones sort first."""
+    return parse(value) or semver.Version(0)

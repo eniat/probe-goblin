@@ -25,9 +25,9 @@ def framing_state(page: Page, policies: list[csp.Policy]) -> tuple[bool, str, li
     xfo_values = [v.strip() for v in page.header_all("x-frame-options")]
     xfo_tokens = [t.strip().lower() for v in xfo_values for t in v.split(",") if t.strip()]
     header_fa = [
-        p.get("frame-ancestors")
+        p.directives["frame-ancestors"]
         for p in policies
-        if p.enforced and p.source == "header" and p.get("frame-ancestors") is not None
+        if p.enforced and p.source == "header" and "frame-ancestors" in p.directives
     ]
     meta_fa = [p for p in policies if p.source == "meta" and p.get("frame-ancestors") is not None]
     if meta_fa:

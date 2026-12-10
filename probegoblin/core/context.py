@@ -47,6 +47,14 @@ class TargetContext:
     def https(self) -> bool:
         return self.scheme == "https"
 
+    @property
+    def landing(self) -> Page:
+        """The landing page. Modules only run once discovery has fetched it."""
+        page = self.store.landing
+        if page is None:
+            raise RuntimeError("landing page not fetched before the modules ran")
+        return page
+
     async def fetch(self, url: str, module: str, method: str = "GET", **kwargs) -> Page:
         """Fetch once: plain GETs already in the page store are not requested again."""
         plain = method == "GET" and set(kwargs) <= {"max_bytes"}

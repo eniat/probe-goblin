@@ -130,7 +130,8 @@ def split_fields(group: Group) -> tuple[list[str], list[str]]:
     """
     if len(group.instances) == 1:
         return [], [attr for _, attr in FIELDS]
-    same, differ = [], []
+    same: list[str] = []
+    differ: list[str] = []
     for _, attr in FIELDS:
         values = [getattr(f, attr) for _, f in group.instances]
         (same if all(v == values[0] for v in values) else differ).append(attr)
@@ -198,22 +199,22 @@ def shared_infrastructure(results: list[TargetResult]) -> list[Shared]:
     by_targets: dict[frozenset[int], Shared] = {}
 
     def entry(targets: set[int]) -> Shared:
-        key = frozenset(targets)
-        if key not in by_targets:
-            by_targets[key] = Shared(targets=sorted(targets))
-        return by_targets[key]
+        sharers = frozenset(targets)
+        if sharers not in by_targets:
+            by_targets[sharers] = Shared(targets=sorted(targets))
+        return by_targets[sharers]
 
     for (name, value), targets in facts.items():
         if len(targets) > 1 and name in INFRA_FACTS:
             entry(targets).facts.append((name, value))
-    for module, table, targets in tables.values():
+    for module_name, table, targets in tables.values():
         if len(targets) > 1:
-            entry(targets).tables.append((module, table))
+            entry(targets).tables.append((module_name, table))
     # Tech and WAF only join a group already shared for an infrastructure reason.
     for (name, value), targets in facts.items():
-        key = frozenset(targets)
-        if len(targets) > 1 and name not in INFRA_FACTS and key in by_targets:
-            by_targets[key].facts.append((name, value))
+        sharers = frozenset(targets)
+        if len(targets) > 1 and name not in INFRA_FACTS and sharers in by_targets:
+            by_targets[sharers].facts.append((name, value))
     order = ("IP", "TLS", "WAF", "Tech")
     for shared in by_targets.values():
         shared.facts.sort(key=lambda fact: order.index(fact[0]))

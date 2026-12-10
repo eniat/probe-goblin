@@ -11,9 +11,11 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 
@@ -128,7 +130,7 @@ def _same_host(url: str, host: str, port: int, scheme: str) -> bool:
     return parsed.host == host and port_of == port and parsed.scheme == scheme
 
 
-def to_set_cookie(cookie: dict, page_url: str) -> SetCookie:
+def to_set_cookie(cookie: Mapping[str, Any], page_url: str) -> SetCookie:
     attrs: dict[str, str] = {"path": cookie.get("path", "/")}
     domain = cookie.get("domain", "")
     if domain.startswith("."):
@@ -208,7 +210,7 @@ class BrowserStage:
         if self.settings.pinned_ip:
             args.append(f"--host-resolver-rules=MAP {self.host} {self.settings.pinned_ip}")
         async with async_playwright() as p:
-            proxy = {"server": self.settings.proxy} if self.settings.proxy else None
+            proxy: Any = {"server": self.settings.proxy} if self.settings.proxy else None
             browser = await p.chromium.launch(
                 executable_path=chromium_path(), args=args, proxy=proxy
             )
@@ -222,7 +224,7 @@ class BrowserStage:
                     java_script_enabled=True,
                 )
                 if self.settings.cookie:
-                    await context.add_cookies(self._cookies())
+                    await context.add_cookies(cast(Any, self._cookies()))
                 await context.route("**/*", self._route)
                 for url in page_urls:
                     if self.data.loads >= limit:
@@ -261,7 +263,7 @@ class BrowserStage:
                 )
         return cookies
 
-    def _cookie_for_target(self, cookie: dict) -> bool:
+    def _cookie_for_target(self, cookie: Mapping[str, Any]) -> bool:
         domain = cookie.get("domain", "").lstrip(".").lower()
         host = self.host.lower()
         return host == domain or host.endswith("." + domain)

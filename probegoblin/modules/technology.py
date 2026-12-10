@@ -181,11 +181,11 @@ class TechnologyGoblin(Goblin):
                 )
             ]
         out: list[Finding] = []
-        landing = ctx.store.landing
+        landing = ctx.landing
         async with IntelClient() as client:
             for tech in versioned:
                 try:
-                    cves = await nvd.lookup(client, tech.cpe, tech.version)
+                    cves = await nvd.lookup(client, tech.cpe or "", tech.version or "")
                 except SourceError as exc:
                     out.append(
                         self.not_assessed(ctx.target, f"NVD lookup for {tech.label}", str(exc))

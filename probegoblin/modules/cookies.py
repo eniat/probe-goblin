@@ -12,6 +12,18 @@ from probegoblin.core.context import TargetContext
 from probegoblin.core.htmlparse import Form, HtmlInfo, parse_html
 from probegoblin.core.models import Finding, ModuleResult, Status, Table
 from probegoblin.core.registry import Goblin
+from probegoblin.core.secrets import mask
+
+# Session identifiers carried in a URL: ;jsessionid= path parameters and common query names.
+SESSION_IN_URL = re.compile(
+    r"(?i)(;|[?&])(jsessionid|phpsessid|aspsessionid[a-z]*|sessionid|session_id|sessid|sid|"
+    r"cfid|cftoken)=([^&#;\s'\"<>]+)"
+)
+# socket.io and Engine.IO put a connection id (sid=) in every polling URL. It identifies a
+# websocket connection, not a login session, so those URLs are left out.
+REALTIME_TRANSPORT = re.compile(r"(?i)/(socket|engine)\.io/|[?&]EIO=\d")
+# Short generic names: only counted when the value is long enough to be a session.
+WEAK_SESSION_NAMES = {"sid", "cfid", "cftoken"}
 
 MDN = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie"
 SENSITIVE = (cookielib.SESSION, cookielib.CSRF, cookielib.UNKNOWN)
@@ -97,7 +109,9 @@ class CookieGoblin(Goblin):
     prefix = "COO"
     order = 30
     uses_browser = True
-    description = "Secure, HttpOnly, SameSite, lifetime, scope and prefix rules for each cookie"
+    description = (
+        "Cookie attributes and scope, remember me, password autocomplete, session tokens in URLs"
+    )
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
@@ -128,6 +142,8 @@ class CookieGoblin(Goblin):
             )
         )
         result.findings.extend(self._remember_me(ctx))
+        result.findings.extend(self._password_autocomplete(ctx))
+        result.findings.extend(self._token_in_url(ctx))
         if not seen:
             if not result.findings[1:]:
                 result.not_assessed_reason = "no cookies returned"
@@ -173,20 +189,138 @@ class CookieGoblin(Goblin):
         ctx.shared["session_cookies"] = sessions
         return result
 
-    def _remember_me(self, ctx: TargetContext) -> list[Finding]:
-        """Login forms offering to keep the user signed in, from fetched HTML and, for pages
-        built by script, from the browser's DOM."""
-        forms: list[tuple[str, HtmlInfo]] = []
+    @staticmethod
+    def _html_sources(ctx: TargetContext) -> list[tuple[str, HtmlInfo]]:
+        """Fetched HTML, and for pages built by script, the browser's DOM."""
+        out: list[tuple[str, HtmlInfo]] = []
         for page in ctx.store.all_pages():
             info = ctx.store.info(page)
             if info is not None and page.ok:
-                forms.append((page.final_url or page.url, info))
+                out.append((page.final_url or page.url, info))
         for page in getattr(ctx.browser, "pages", None) or []:
             if page.dom:
-                forms.append((page.final_url or page.url, parse_html(page.dom)))
+                out.append((page.final_url or page.url, parse_html(page.dom)))
+        return out
+
+    def _password_autocomplete(self, ctx: TargetContext) -> list[Finding]:
+        """Password fields a browser may offer to save: autocomplete not off or new-password,
+        on the field or inherited from its form."""
         out: list[Finding] = []
         seen: set[str] = set()
-        for url, info in forms:
+        for url, info in self._html_sources(ctx):
+            fields = []
+            for form in info.forms:
+                for name, value in form.passwords:
+                    effective = value if value is not None else form.autocomplete
+                    if effective in ("off", "new-password"):
+                        continue
+                    shown = f'autocomplete="{value}"' if value is not None else "no autocomplete"
+                    if value is None and form.autocomplete is not None:
+                        shown += f' (form autocomplete="{form.autocomplete}")'
+                    fields.append(f"Password field {name or '(no name)'}: {shown}")
+            if not fields or url in seen:
+                continue
+            seen.add(url)
+            out.append(
+                self.finding(
+                    title="Password field allows autocomplete",
+                    status=Status.INFO,
+                    affected_url=url,
+                    observed="\n".join(dict.fromkeys(fields)),
+                    expected='autocomplete="off" on the password field or its form',
+                    why_it_matters=(
+                        "The browser may offer to store the password, so anyone using the same "
+                        "computer or browser profile can sign in. Most browsers now ignore "
+                        "autocomplete=off on login forms and OWASP supports password managers, "
+                        "so this is reported as informational."
+                    ),
+                    remediation=(
+                        'Set autocomplete="off" on password fields where policy requires it, or '
+                        '"new-password" on registration and change forms.'
+                    ),
+                    reproduce=[
+                        ctx.curl(url, "-s") + " | grep -ioE '<input[^>]*type=.?password[^>]*>'"
+                    ],
+                )
+            )
+        return out
+
+    def _token_in_url(self, ctx: TargetContext) -> list[Finding]:
+        """Session identifiers carried in URLs: links, form actions, redirects, final URLs."""
+        sightings: list[tuple[str, str, str]] = []  # (parameter=masked, where, page)
+
+        def check(url: str, where: str, page: str) -> None:
+            try:
+                parsed = httpx.URL(page).join(url)
+            except (httpx.InvalidURL, ValueError):
+                return
+            if parsed.host and parsed.host.lower() != ctx.host.lower():
+                return
+            if REALTIME_TRANSPORT.search(str(parsed)):
+                return  # socket.io / Engine.IO connection ids, not login sessions
+            for match in SESSION_IN_URL.finditer(str(parsed)):
+                name, value = match.group(2).lower(), match.group(3)
+                if len(value) < (16 if name in WEAK_SESSION_NAMES else 8):
+                    continue
+                entry = (f"{name}={mask(value)}", where, page)
+                if entry not in sightings:
+                    sightings.append(entry)
+
+        for page in ctx.store.all_pages():
+            base = page.final_url or page.url
+            check(base, "URL", base)
+            for hop in page.chain:
+                if hop.header("location"):
+                    check(hop.header("location") or "", "redirect Location", hop.url)
+        for url, info in self._html_sources(ctx):
+            for ref in info.urls:
+                check(ref, "link", url)
+            for form in info.forms:
+                if form.action:
+                    check(form.action, "form action", url)
+        for response in getattr(ctx.browser, "responses", None) or []:
+            check(response.url, "request made by the browser", response.page_url)
+        if not sightings:
+            return []
+        first_page = sightings[0][2]
+        lines = [f"{param} in {where} on {page}" for param, where, page in sightings[:5]]
+        if len(sightings) > 5:
+            lines.append(f"and {len(sightings) - 5} more")
+        return [
+            self.finding(
+                title="Session token in URL",
+                status=Status.MEDIUM,
+                affected_url=first_page,
+                observed="\n".join(lines),
+                expected="Session identifiers only in cookies",
+                why_it_matters=(
+                    "A session identifier in the URL leaks through browser history, proxy and "
+                    "server logs, and the Referer header sent to other sites, so anyone who "
+                    "sees the URL can take over the session."
+                ),
+                remediation=(
+                    "Keep session identifiers in cookies only and turn off URL rewriting (for "
+                    "Java, tracking-mode COOKIE; for PHP, session.use_only_cookies and "
+                    "session.use_trans_sid=0)."
+                ),
+                reproduce=[
+                    ctx.curl(first_page, "-s", "-D", "-")
+                    + ' | grep -oiE "[;?&](jsessionid|phpsessid|aspsessionid[a-z]*|sessionid|'
+                    'session_id|sessid|sid|cfid|cftoken)=[^&#\\"\' <>]+"'
+                ],
+                manual_steps=[
+                    "Check whether the value is a live session: replay a request with only the "
+                    "URL token (no cookie) and see if it is treated as logged in.",
+                ],
+            )
+        ]
+
+    def _remember_me(self, ctx: TargetContext) -> list[Finding]:
+        """Login forms offering to keep the user signed in, from fetched HTML and, for pages
+        built by script, from the browser's DOM."""
+        out: list[Finding] = []
+        seen: set[str] = set()
+        for url, info in self._html_sources(ctx):
             for form in info.forms:
                 if not form.has_password:
                     continue

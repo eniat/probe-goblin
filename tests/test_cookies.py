@@ -150,3 +150,40 @@ def test_logout_invalidation_is_a_manual_step():
     result, _ = scan("sid=abcdef123456; Secure; HttpOnly")
     manual = [f for f in result.findings if f.status == Status.MANUAL_CHECK][0]
     assert any("not invalidated on logout" in step for step in manual.manual_steps)
+
+
+def test_password_autocomplete_is_info_unless_turned_off():
+    login = make_page(
+        f"{TARGET}login",
+        body=(
+            "<form method=post><input name=user><input type=password name=pass></form>"
+            '<form autocomplete="off"><input type=password name=pin></form>'
+            '<form><input type=password name=new autocomplete="new-password"></form>'
+            '<form><input type=password name=current autocomplete="current-password"></form>'
+        ),
+    )
+    result, _ = scan("sid=abcdef123456; Secure; HttpOnly", extra_pages=[login])
+    hit = [f for f in result.findings if f.title == "Password field allows autocomplete"]
+    assert len(hit) == 1 and hit[0].status == Status.INFO
+    assert hit[0].observed.splitlines() == [
+        "Password field pass: no autocomplete",
+        'Password field current: autocomplete="current-password"',
+    ]
+
+
+def test_session_token_in_url_is_medium_and_masked():
+    page = make_page(
+        f"{TARGET}shop",
+        body=(
+            '<a href="/cart;jsessionid=A1B2C3D4E5F6A7B8">cart</a>'
+            '<a href="/x?sid=12">short sid is not a session</a>'
+            '<a href="https://other.example.org/?PHPSESSID=abcdefabcdef">other site</a>'
+            '<script src="/socket.io/?EIO=4&transport=polling&sid=7wF0abcdefghijklmnop">'
+            "</script>"
+        ),
+    )
+    result, _ = scan("sid=abcdef123456; Secure; HttpOnly", extra_pages=[page])
+    hit = [f for f in result.findings if f.title == "Session token in URL"]
+    assert len(hit) == 1 and hit[0].status == Status.MEDIUM
+    assert hit[0].observed == f"jsessionid=A1B2...(16 chars) in link on {TARGET}shop"
+    assert "A1B2C3D4E5F6A7B8" not in hit[0].observed

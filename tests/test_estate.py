@@ -246,3 +246,17 @@ def test_html_has_both_views():
     assert page.count('class="finding group"') == len([g for g in estate.group_findings(results)])
     single = export.to_html(results[:1], Settings(), lambda v: v or "")
     assert 'id="view-finding"' not in single
+
+
+def test_html_report_csp_allows_only_its_own_script():
+    import base64
+    import hashlib
+    import re
+
+    page = export.to_html(estate_results(), Settings(), lambda v: v or "")
+    policy = re.search(r'http-equiv="Content-Security-Policy" content="([^"]+)"', page).group(1)
+    assert policy.startswith("default-src 'none'; script-src 'sha256-")
+    scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+    assert len(scripts) == 1 and scripts[0] == export.SCRIPT
+    digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
+    assert f"'sha256-{digest}'" in policy

@@ -16,6 +16,9 @@ GOOD = [
     ("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Embedder-Policy", "require-corp"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
 ]
 
 
@@ -203,3 +206,15 @@ def test_csp_parser():
     policy = csp.parse_policy("Script-Src 'SELF' https://A.example.com; script-src *", "header")
     assert policy.directives["script-src"] == ["'self'", "https://A.example.com"]
     assert policy.duplicates == ["script-src"]
+
+
+def test_spectre_isolation_lists_each_missing_header():
+    findings = results([("Cross-Origin-Opener-Policy", "same-origin-allow-popups")])
+    found = [f for f in findings if f.title == "Insufficient site isolation against Spectre"]
+    assert len(found) == 1 and found[0].status == Status.LOW
+    assert found[0].observed.splitlines() == [
+        "1. Cross-Origin-Opener-Policy is same-origin-allow-popups, not same-origin",
+        "2. Cross-Origin-Embedder-Policy not set",
+        "3. Cross-Origin-Resource-Policy not set",
+    ]
+    assert "Site isolation against Spectre" in by_status(results(GOOD), Status.OK)

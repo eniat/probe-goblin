@@ -24,6 +24,9 @@ class Form:
     method: str
     inputs: list[tuple[str, str]] = field(default_factory=list)  # (type, name)
     checkboxes: list[str] = field(default_factory=list)  # "name id" of each checkbox
+    autocomplete: str | None = None  # the form's own autocomplete attribute, None when absent
+    # (name, autocomplete attribute or None when absent) of each password field
+    passwords: list[tuple[str, str | None]] = field(default_factory=list)
     text: str = ""  # visible text inside the form, labels included (capped)
 
     @property
@@ -134,17 +137,24 @@ class _Parser(HTMLParser):
         elif tag == "meta":
             info.metas.append(a)
         elif tag == "form":
-            self._form = Form(action=a.get("action"), method=(a.get("method") or "get").lower())
+            self._form = Form(
+                action=a.get("action"),
+                method=(a.get("method") or "get").lower(),
+                autocomplete=a["autocomplete"].strip().lower() if "autocomplete" in a else None,
+            )
             info.forms.append(self._form)
             if a.get("action"):
                 info.urls.append(a["action"])
         elif tag in ("input", "textarea", "select", "button") and self._form is not None:
             kind = a.get("type", "text" if tag == "input" else tag).lower()
             self._form.inputs.append((kind, a.get("name", "")))
+            if kind == "password":
+                value = a["autocomplete"].strip().lower() if "autocomplete" in a else None
+                self._form.passwords.append((a.get("name", ""), value))
             if kind == "checkbox":
                 self._form.checkboxes.append(f"{a.get('name', '')} {a.get('id', '')}".strip())
         elif tag in ("a", "iframe", "img", "area") and (a.get("href") or a.get("src")):
-            info.urls.append(a.get("href") or a.get("src"))
+            info.urls.append(a.get("href") or a.get("src") or "")
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":

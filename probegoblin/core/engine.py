@@ -42,6 +42,8 @@ BlockedFn = Callable[[str], Awaitable[str]]
 def browser_urls(store: PageStore) -> list[str]:
     """Landing page plus up to three login, account or password reset pages that returned 200."""
     landing = store.landing
+    if landing is None:
+        return []
     urls = [landing.final_url or landing.url]
     pages = store.tagged("login", "account", "password_reset")
     pages.sort(key=lambda p: p.source != "login_option")  # --login pages first
@@ -166,6 +168,7 @@ class Engine:
         result.favicon_hash = ctx.summary.get("favicon_hash")
         result.waf_summary = ctx.summary.get("waf")
         result.tls_summary = ctx.summary.get("tls")
+        result.grade = ctx.summary.get("grade")
         result.duration = time.monotonic() - started
         return result
 
@@ -182,7 +185,8 @@ class Engine:
         if reason:
             ctx.browser_reason = reason
             return
-        chains, queries = [], []
+        chains: list[str] = []
+        queries: list[dict] = []
         if "TechnologyGoblin" in names:
             from probegoblin.modules import _fingerprints
 

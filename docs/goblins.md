@@ -1,0 +1,214 @@
+# Goblins
+
+Requests are extra Python requests beyond the shared page store.
+
+## TechnologyGoblin `--tech`
+
+- Server, language, framework, CMS, JS frameworks, CDN, proxy, hosting and integrations, from the webappanalyzer fingerprints (headers, cookies, HTML, meta, script URLs and content, robots.txt, plus JS globals and DOM from the browser).
+- Version and debug headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Debug-Token`, `X-Runtime`, `Server-Timing` and similar).
+- Timing headers (`Server-Timing`, `X-Runtime`, `X-Envoy-Upstream-Service-Time`) are one INFO finding for the whole run, with a count of responses per header and one example value.
+- Favicon mmh3 hash (Shodan format), matched against a small set of verified hashes and always printed.
+- whatweb at aggression 1 as a second opinion, with redirects off.
+- With `NVD_API_KEY`: CVEs for server-side versions.
+- Requests: none (whatweb sends one request of its own).
+- Limits:
+    - Fingerprints only see what was fetched.
+    - Server-side CVEs are version-based and unconfirmed; distributions backport fixes without changing the version.
+    - The favicon list is small; a match identifies the favicon, not the version.
+    - whatweb cannot be pinned, so it is skipped with `--ip`.
+
+## HeaderGoblin `--headers`
+
+- CSP (header or meta, enforced or Report-Only, multiple policies, `unsafe-inline` and its neutralisation by nonces, hashes or `strict-dynamic`, wildcards, `data:`, `blob:`, `object-src`, `base-uri`, known bypass hosts from Google CSP Evaluator).
+- HSTS, X-Content-Type-Options, X-XSS-Protection (`0` or absent recommended), Referrer-Policy.
+- Permissions-Policy and cross-origin headers, for information.
+- Two or more CSP problems on a page are raised as one `Content-Security-Policy weaknesses` finding at the worst level, listing each problem with its level and the policy once. HSTS problems are grouped the same way as `Strict-Transport-Security weaknesses`. A single problem keeps its own title.
+- Landing page and every login, account and password reset page, with differences between them.
+- `Insufficient site isolation against Spectre` (LOW): Cross-Origin-Opener-Policy not `same-origin`, Cross-Origin-Embedder-Policy not `require-corp` or `credentialless`, or Cross-Origin-Resource-Policy missing or invalid on HTML pages. Each problem is a numbered line.
+- Requests: none.
+- Limits:
+    - The CSP bypass list covers common hosts, not every JSONP endpoint.
+    - Pages behind authentication are only seen with `--cookie`.
+
+## CookieGoblin `--cookies`
+
+- Every cookie from `Set-Cookie` (including on redirects) and every cookie set by JavaScript in the browser.
+- Secure, HttpOnly, SameSite, lifetime, Domain, Path, duplicates, `__Host-` and `__Secure-` rules, judged against the cookie's likely purpose (session, CSRF, analytics, preference, load balancer).
+- `Remember me option on login form` (LOW): a form with a password field and a checkbox named or labelled remember me, keep me signed in, stay logged in or remember this device. Read from fetched HTML and from the browser's DOM, so script-built login pages count.
+- `Password field allows autocomplete` (INFO): a password field without `autocomplete="off"` or `"new-password"`, on the field or its form. Informational because most browsers now ignore autocomplete=off on login forms.
+- `Session token in URL` (MEDIUM): `;jsessionid=` or session-style query parameters (`PHPSESSID`, `sessionid`, `sid` and similar) in links, form actions, redirects, final URLs and requests the browser made, on the target's host. Values are shown as their first 4 characters. socket.io and Engine.IO connection ids are left out.
+- The manual check for cookies after login includes replaying the old session cookie after logout (session invalidation).
+- Requests: none.
+- Limits:
+    - Cookies issued after login are not seen; this is always listed as a manual check.
+    - Purpose is guessed from the name.
+    - Chromium reports `SameSite=Lax` for cookies without the attribute, so Lax from the browser is not trusted.
+
+## ClickjackGoblin `--clickjack`
+
+- X-Frame-Options and CSP `frame-ancestors` on every HTML page fetched; meta and Report-Only `frame-ancestors` are ignored, as browsers ignore them.
+- Browser confirmation: each browsed page is loaded in an iframe on a local page and recorded as framed, blocked or broke out.
+- Any frameable page is LOW. The session cookie's SameSite value is noted, because Lax or Strict makes authenticated clickjacking unlikely.
+- Gives a PoC HTML snippet to open locally.
+- Requests: none (up to 4 browser loads).
+- Limits:
+    - Chromium blocks frame-busting navigation from cross-origin frames, so scripts that try to break out show as blocked attempts.
+    - Results reflect current Chromium, not older browsers.
+
+## CacheGoblin `--cache`
+
+- Cache-Control, Pragma, Expires and Vary on login, account, password reset and API responses, judged by what the page contains (password form, anti-CSRF token, session cookie).
+- When none of those pages is found, the landing page is checked instead and every problem is INFO, titled `Landing page ...`.
+- With `--cookie`: compares the authenticated and anonymous responses for the same pages.
+- Requests: up to 4 with `--cookie`, otherwise none.
+- Limits:
+    - Cannot see what intermediary caches actually store.
+
+## CompressionGoblin `--compression`
+
+- Content-Encoding on the landing and sensitive pages. Raises a BREACH manual check only when a compressed response also holds a secret token.
+- Requests: none.
+- Limits:
+    - Does not test reflection, so BREACH is never confirmed.
+
+## CORSGoblin `--cors`
+
+- Probes the landing page and up to 4 API URLs with `https://probegoblin.invalid`, `null`, a prefix-match origin and a suffix-match origin (including the port when it is not the default).
+- Reflected or `null` origins with credentials, wildcards, missing `Vary: Origin`, status changes.
+- Reflected origins with credentials are MEDIUM, as ProbeGoblin does not see what the response holds. Raise to HIGH by hand if it carries personal, account or other sensitive data, or tokens that act on the user's behalf.
+- Requests: up to 20.
+- Limits:
+    - Only paths in the page store are probed.
+    - Confirming data exposure needs an authenticated request, given as a manual step.
+
+## RedirectGoblin `--redirects`
+
+- Plain HTTP to HTTPS (permanent, same host), HTTPS to HTTP downgrades, loops, long chains, hostname canonicalisation.
+- Mixed content from the HTML and from the browser's console and network log, active and passive kept apart.
+- Lists redirect-style parameters (`next`, `url`, `redirect_uri`, `returnUrl` and similar) as manual checks. Never tests them.
+- `Basic authentication over unencrypted HTTP` (HIGH) and `Digest authentication over unencrypted HTTP` (MEDIUM): a 401 with that `WWW-Authenticate` scheme on any plain HTTP response seen, including the HTTP check.
+- Requests: 1 plus same-host redirects.
+- Limits:
+    - HTTPS is not checked for an `http://` target, because it is outside the target given.
+
+## HostGoblin `--host`
+
+- `Host: probegoblin.invalid` and `X-Forwarded-Host: probegoblin.invalid` on the landing page; reflection in Location, headers, canonical tags, links, scripts or body.
+- Requests: 2.
+- Limits:
+    - Cache poisoning and reset link poisoning are not tested; manual steps cover them.
+
+## DisclosureGoblin `--disclosure`
+
+- `/.git/HEAD`, `/.env`, `/.DS_Store`, server-status and server-info, phpinfo, `web.config`, cross-domain policies, backup archives, configurable in the config file.
+- Tech path packs (WordPress, Drupal, Joomla, Spring Boot, Laravel, Symfony, ASP.NET) when the technology is detected or seen in responses.
+- `Admin interface reachable` (MEDIUM): 20 admin and management paths (`/admin`, `/administrator/`, `/wp-admin/`, Tomcat Manager and Host Manager, phpMyAdmin, Adminer, Jenkins, WebLogic, JBoss, Felix, Solr, Kibana, Grafana, Umbraco, TYPO3, Sitecore and others). A 401 counts as reachable. A 200 counts only when it is not the not-found page or the home page and shows a login form or the product's name in its title. 403 is not raised.
+- Content is confirmed (for example `ref:` in `.git/HEAD`, `KEY=value` lines in `.env`) and compared with three not-found baselines before anything is reported. At most 4 KB of each file is read; the heap dump is checked with HEAD only.
+- Every stored response is scanned for stack traces, debug pages, internal paths, default pages and directory listings.
+- Source maps confirmed with a 1 KB read; security.txt parsed against RFC 9116.
+- Requests: about 35 to 50.
+- Limits:
+    - Fixed path lists, no brute forcing.
+    - A 403 on a dotfile is only reported when the not-found baseline differs.
+
+## RobotsGoblin `--robots`
+
+- Interesting robots.txt and sitemap entries (admin, backup, staging, dev, internal, API, config and similar), with the status each returned. Off-host entries are listed and never requested.
+- Requests: none.
+
+## APIGoblin `--api`
+
+- Swagger and OpenAPI documents (title, version, path and operation counts), Swagger UI, GraphiQL, API version disclosure, verbose JSON errors.
+- GraphQL introspection with one GET query, never POST.
+- Requests: 1.
+- Limits:
+    - Only the configured API paths are checked.
+    - A server that rejects GET queries is reported as not assessed.
+
+## LeakGoblin `--leaks`
+
+- Same-host and third-party JavaScript, HTML and headers already collected: AWS keys, Google API keys, Stripe keys, Slack and GitHub tokens, private keys, JWTs, generic secret assignments, cloud storage buckets, internal hosts and private IPs, email addresses, and API endpoints for testing.
+- Keys that can be public by design (Google browser keys, Stripe publishable keys) are manual checks.
+- Requests: none.
+- Limits:
+    - Pattern matching; generic matches can be false positives.
+    - Third-party JS is only scanned when the browser stage runs.
+
+## JSGoblin `--javascript`
+
+- Runtime: 170 libraries read from the live page by property reads only; 125 of the expressions are verified in Chromium against the real npm packages, the rest are labelled "expression not verified".
+- Static: RetireJS signatures for CDN URLs, version banners, code signatures and file hashes, on same-host and third-party scripts. Whole files are scanned, up to `max_js_bytes`.
+- webpack license files: when a bundle says `For license information please see main.js.LICENSE.txt`, that file is fetched (up to 10) and scanned, as it holds the banners minification removed from the bundle.
+- `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, scripts that returned an HTML page instead (a login redirect or an app's catch-all page), and discovery that stopped before scripts were fetched.
+- For each library: detected version and method, latest version and release date (npm), end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
+- When no online source answers (a client network with restricted outbound access, for example), CVEs come from the RetireJS data bundled with ProbeGoblin, marked `RetireJS (offline)` in the table and in each finding. Levels then come from RetireJS's own low, medium and high ratings, as it has no CVSS scores, and newer advisories may be missing.
+- When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
+- Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
+- A filename alone never gives a version: the library shows `Unknown`.
+- A version taken from a URL path (for example `/static/3.1.0/lodash.min.js`) gives way to the file's own banner when they disagree.
+- A banner paired with a version from the next bundled module (a webpack module boundary between them) is ignored.
+- Second look: every detected version is checked again the way its reproduce step does it, before it is reported.
+    - Banner, code signature and file hash: the same-host file is fetched again with the same cookies and headers, and must still match. Third-party files are checked from a second browser visit to the page that loaded them; they are never requested directly.
+    - Runtime: the page is loaded again in a fresh browser and the expression must return the same version.
+    - URL path version: confirmed only when the file's own banner agrees.
+    - Observed shows what matched the first time (`Matched in ...`), then `Confirmed:` or `Not confirmed:` for each check.
+    - A version that no check confirms is marked `Unconfirmed` in the table. Its known vulnerability and end of life findings become MANUAL CHECK with the same title, and Why says which level to report at once confirmed. Outdated stays INFO.
+    - Reproduce for a file is `curl ... | grep -oF '<matched text>'`, so it prints exactly what was matched; for runtime it says to use a private window with extensions off and the top frame selected in DevTools.
+- Third-party scripts without SRI.
+- Third-party script hosts are looked up in DNS (no request is sent to them). `Script loaded from an unregistered domain` (HIGH) when the host's domain does not exist, as anyone could register it; `Script host does not resolve` (INFO) when the domain exists but the host does not. A resolver that denies the top-level domain too is not trusted and the check is not assessed.
+- Requests: one per same-host script with a detected version (the second look, at most `max_js_files` plus 10 license files), and up to 4 more browser loads. Lookups go to the intelligence sources.
+- Limits:
+    - A CVE is only reported when the version is inside the published affected range, but the vulnerable function may not be used.
+    - Some libraries expose no version and show as present only.
+    - Libraries compiled into a bundle with their banners stripped and no license file expose neither a global nor a banner, and cannot be detected.
+
+## MethodsGoblin `--methods`
+
+- `OPTIONS` to the landing page and API paths; `Allow`, `Public`, `DAV` and `Access-Control-Allow-Methods`.
+- PUT, DELETE, TRACE, CONNECT, PATCH and WebDAV methods are listed as `Manual check: advertised, not tested`. They are never sent.
+- nmap is not used: its http-methods script always sends POST and a random method.
+- Requests: up to 5.
+- Limits:
+    - Advertised methods are often rejected in practice.
+
+## TLSGoblin `--tls`
+
+- `testssl --jsonfile <tmp> <url>` with testssl's default checks (plus `--ip` when pinned). Protocols, ciphers, forward secrecy, certificate, renegotiation, TLS compression and vulnerability checks, grouped, with testssl's own ratings.
+- The TLS table shows each group once, in testssl's order, with plain check names. Ratings and results use testssl's own terminal colours: CRITICAL bold red, HIGH red, MEDIUM yellow, LOW bold yellow, WARN magenta, OK green, INFO plain. Each group name takes the colour of its worst rating.
+- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use` (INFO), with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl does not rate these.
+- Each finding's "Why it matters" ends with a rating line, for example `Rating: testssl.sh CRITICAL (bold red), raised here as MEDIUM.` ProbeGoblin's levels for TLS:
+    - An untrusted chain is MEDIUM, or LOW when the chain ends at a private CA (testssl's `self signed CA in chain`), as that is expected on internal services.
+    - An expired certificate is MEDIUM; one close to expiry is INFO.
+    - Heartbleed and Winshock are CRITICAL; SSLv2, SSLv3, NULL, anonymous and export ciphers, CCS, Ticketbleed, ROBOT and DROWN are HIGH.
+    - Anything not listed keeps testssl's rating.
+- Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each.
+- Requests: none from ProbeGoblin (testssl makes its own connections).
+- Limits:
+    - testssl tests every IP the hostname resolves to, which can take a long time behind a CDN.
+    - HSTS and BREACH results are left to HeaderGoblin and CompressionGoblin.
+
+## IPGoblin `--direct-ip`
+
+- `GET http://<ip>/` and `GET https://<ip>/` for up to 4 resolved IPs, compared with the hostname's response.
+- Requests: up to 8.
+- Limits:
+    - Only the resolved IPs are tried, not origin servers hidden behind a CDN.
+
+## WAFGoblin `--waf`
+
+- `wafw00f <url>`, runs last. Corroborated with CDN and WAF headers and cookies already seen (Cloudflare, CloudFront, Akamai, Imperva, Sucuri, Fastly, F5 and others).
+- Reports "No WAF identified by wafw00f", never "no WAF".
+- Requests: none from ProbeGoblin (wafw00f sends its own).
+- Limits:
+    - wafw00f cannot be pinned, so it is skipped with `--ip`.
+    - Many WAFs are not fingerprinted.
+
+## GradeGoblin `--grade`
+
+- One header grade per target, scored the way Mozilla's HTTP Observatory does: start at 100, apply each test's penalty, and add bonuses only when the score is already 90 or more. Grades A+ to F use the Observatory's boundaries.
+- Tests and score changes follow the published Observatory grader (`@mdn/mdn-http-observatory` 1.4.8): Content Security Policy, cookies, CORS, redirection, Referrer Policy, HSTS, Subresource Integrity, X-Content-Type-Options, X-Frame-Options (or CSP frame-ancestors) and Cross-Origin-Resource-Policy.
+- Shown in the target's summary panel, as a row in the multi-target overview grid, in the HTML report and JSON, and as a table listing every test with its result and score change.
+- An `OBSERVATION`, not a finding to report: the other Goblins carry the detail and the levels.
+- Requests: up to 2 (the landing page with an `Origin` header for the CORS test, and `http://<host>/` when RedirectGoblin did not already fetch it).
+- Limits:
+    - HSTS preloading and certificate validity are not checked, so their results never apply. The live Observatory can score a preloaded site 5 higher.

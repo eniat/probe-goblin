@@ -30,7 +30,7 @@ class MethodsGoblin(Goblin):
         return MAX_URLS
 
     def urls(self, ctx: TargetContext) -> list[str]:
-        landing = ctx.store.landing
+        landing = ctx.landing
         urls = [landing.final_url or landing.url]
         api_paths = set(ctx.settings.api_paths)
         for page in ctx.store.all_pages():

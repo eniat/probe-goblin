@@ -76,7 +76,7 @@ class CORSGoblin(Goblin):
         return MAX_URLS * 4
 
     def urls(self, ctx: TargetContext) -> list[str]:
-        urls = [ctx.store.landing.final_url or ctx.store.landing.url]
+        urls = [ctx.landing.final_url or ctx.landing.url]
         api_paths = set(ctx.settings.api_paths)
         for page in ctx.store.all_pages():
             path = page.url.removeprefix(ctx.target.rstrip("/"))
@@ -99,7 +99,7 @@ class CORSGoblin(Goblin):
                 )
                 if page.status is not None:
                     outcomes.append(outcome(probe, page))
-            api = url != (ctx.store.landing.final_url or ctx.store.landing.url)
+            api = url != (ctx.landing.final_url or ctx.landing.url)
             result.findings.extend(self._assess(ctx, url, outcomes, api))
         return result
 

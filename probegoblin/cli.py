@@ -309,11 +309,12 @@ def proxy_problem(proxy: str) -> str | None:
     import ssl
 
     url = httpx.URL(proxy)
+    port = url.port or (443 if url.scheme == "https" else 80)
     try:
-        sock = socket.create_connection((url.host, url.port), timeout=3)
+        sock = socket.create_connection((url.host, port), timeout=3)
     except OSError as exc:
         problem = f"nothing is listening there ({exc.strerror or exc})"
-        hint = loopback_hint(url.host, url.port)
+        hint = loopback_hint(url.host, port)
         return f"{problem}\n{hint}" if hint else problem
     with sock:
         if url.scheme != "https":
@@ -329,7 +330,7 @@ def proxy_problem(proxy: str) -> str | None:
         except (OSError, ssl.SSLError):
             return (
                 "the proxy does not speak TLS. Burp and most proxies listen on plain HTTP, "
-                f"also for HTTPS targets: use --proxy http://{url.host}:{url.port}"
+                f"also for HTTPS targets: use --proxy http://{url.host}:{port}"
             )
 
 

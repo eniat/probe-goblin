@@ -250,6 +250,7 @@ class SafeClient:
             if error is not None:
                 page.error = error
                 break
+            assert response is not None  # _send gives a response whenever error is None
             hop = Hop(url=str(current), status=response.status_code, headers=_headers(response))
             page.chain.append(hop)
             location = response.headers.get("location")

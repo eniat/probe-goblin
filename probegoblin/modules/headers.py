@@ -55,7 +55,9 @@ class HeaderGoblin(Goblin):
     flag = "headers"
     prefix = "HDR"
     order = 20
-    description = "CSP, HSTS, X-Content-Type-Options, X-XSS-Protection, Referrer-Policy"
+    description = (
+        "CSP, HSTS, X-Content-Type-Options, X-XSS-Protection, Referrer-Policy, Spectre isolation"
+    )
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
@@ -64,6 +66,7 @@ class HeaderGoblin(Goblin):
             for check in (self._csp, self._hsts, self._nosniff, self._xss, self._referrer):
                 findings.extend(check(ctx, page))
             findings.append(self._informational(ctx, page))
+            findings.extend(self._isolation(ctx, page))
         result.findings = merge_across_pages(findings)
         return result
 
@@ -254,17 +257,15 @@ class HeaderGoblin(Goblin):
                     "Remove 'unsafe-eval' if the application does not need it.",
                 )
 
-        objects = every(
-            lambda p: (
-                None
-                if (p.effective("object-src")[1] or []) == ["'none'"]
-                else (
-                    "No object-src or default-src"
-                    if p.effective("object-src")[0] is None
-                    else f"{p.effective('object-src')[0]} {' '.join(p.effective('object-src')[1])}"
-                )
-            )
-        )
+        def object_problem(p: csp.Policy) -> str | None:
+            directive, sources = p.effective("object-src")
+            if (sources or []) == ["'none'"]:
+                return None
+            if directive is None:
+                return "No object-src or default-src"
+            return f"{directive} {' '.join(sources or [])}"
+
+        objects = every(object_problem)
         if objects:
             add(
                 Status.INFO,
@@ -584,6 +585,71 @@ class HeaderGoblin(Goblin):
                 affected_url=page.url,
                 observed=effective,
                 why_it_matters="Check passed.",
+            )
+        ]
+
+    def _isolation(self, ctx: TargetContext, page: Page) -> list[Finding]:
+        """Site isolation against Spectre: COOP and COEP on documents, CORP on responses."""
+        if not page.is_html:
+            return []
+        problems = []
+        coop = (page.header("cross-origin-opener-policy") or "").split(";")[0].strip().lower()
+        if coop != "same-origin":
+            problems.append(
+                f"Cross-Origin-Opener-Policy is {coop}, not same-origin"
+                if coop
+                else "Cross-Origin-Opener-Policy not set"
+            )
+        coep = (page.header("cross-origin-embedder-policy") or "").split(";")[0].strip().lower()
+        if coep not in ("require-corp", "credentialless"):
+            problems.append(
+                f"Cross-Origin-Embedder-Policy is {coep}, not require-corp or credentialless"
+                if coep
+                else "Cross-Origin-Embedder-Policy not set"
+            )
+        corp = (page.header("cross-origin-resource-policy") or "").strip().lower()
+        if corp not in ("same-origin", "same-site", "cross-origin"):
+            problems.append(
+                f"Cross-Origin-Resource-Policy is {corp}, not a valid value"
+                if corp
+                else "Cross-Origin-Resource-Policy not set"
+            )
+        if not problems:
+            return [
+                self.finding(
+                    title="Site isolation against Spectre",
+                    status=Status.OK,
+                    affected_url=page.url,
+                    observed="COOP same-origin, COEP and CORP set",
+                    why_it_matters="Check passed.",
+                )
+            ]
+        return [
+            self.finding(
+                title="Insufficient site isolation against Spectre",
+                status=Status.LOW,
+                affected_url=page.url,
+                observed="\n".join(f"{n}. {p}" for n, p in enumerate(problems, start=1)),
+                expected=(
+                    "Cross-Origin-Opener-Policy: same-origin, Cross-Origin-Embedder-Policy: "
+                    "require-corp, Cross-Origin-Resource-Policy: same-origin"
+                ),
+                why_it_matters=(
+                    "Without cross-origin isolation, a malicious page in the same browser "
+                    "process can use Spectre-style side channels to read this page's data."
+                ),
+                remediation=(
+                    "Send COOP same-origin and COEP require-corp (or credentialless) on documents, "
+                    "and CORP same-origin or same-site on responses. Test first: COEP blocks "
+                    "cross-origin resources that do not opt in."
+                ),
+                reproduce=[
+                    ctx.curl(page.url, "-sI", "-L")
+                    + " | grep -iE '^cross-origin-(opener|embedder|resource)-policy'"
+                ],
+                references=[
+                    "https://web.dev/articles/why-coop-coep",
+                ],
             )
         ]
 

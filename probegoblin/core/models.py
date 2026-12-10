@@ -153,6 +153,7 @@ class TargetResult(BaseModel):
     favicon_hash: int | None = None
     waf_summary: str | None = None
     tls_summary: str | None = None
+    grade: str | None = None  # header grade from GradeGoblin, e.g. "B (70/100)"
     requests_sent: int = 0
     pages_browsed: int = 0
     blocked: int = 0
