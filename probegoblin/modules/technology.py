@@ -374,7 +374,6 @@ class TechnologyGoblin(Goblin):
                 "--follow-redirect=never",
                 "--color=never",
                 "-q",
-                "--no-errors",
                 f"--log-json={log}",
                 "-U",
                 ctx.settings.user_agent,
@@ -404,7 +403,7 @@ class TechnologyGoblin(Goblin):
                 first = first[:160]
                 reason = f"whatweb exited with code {run.returncode}: {first}"
             else:
-                reason = "could not parse whatweb output"
+                reason = whatweb_error(run.stdout + "\n" + run.stderr, bool(ctx.settings.proxy))
             return None, self.not_assessed(ctx.target, title, reason)
         rows = []
         for entry in entries:
@@ -417,3 +416,15 @@ class TechnologyGoblin(Goblin):
         if not rows:
             return None, None
         return Table(title=title, columns=["Plugin", "Version", "Detail"], rows=rows), None
+
+
+def whatweb_error(output: str, proxied: bool) -> str:
+    """Why whatweb logged nothing, from its own ERROR line when it printed one."""
+    match = re.search(r"ERROR Opening: \S+ - (.+)", output)
+    if not match:
+        return "could not parse whatweb output"
+    reason = f"whatweb could not open the target: {match.group(1).strip()[:160]}"
+    if proxied and "SSL session is not started" in reason:
+        reason += " (whatweb cannot reach HTTPS targets through a proxy; run without --proxy "
+        reason += "for its second opinion)"
+    return reason

@@ -117,7 +117,7 @@ async def resolve(host: str, port: int) -> list[str]:
     return ips
 
 
-async def plan_target(raw: str, pinned_ip: str | None = None) -> TargetPlan:
+async def plan_target(raw: str, pinned_ip: str | None = None, proxied: bool = False) -> TargetPlan:
     plan = TargetPlan(raw=raw, pinned_ip=pinned_ip)
     url, error = validate_target(raw)
     if error:
@@ -135,6 +135,11 @@ async def plan_target(raw: str, pinned_ip: str | None = None) -> TargetPlan:
         elif pinned_ip not in ips:
             plan.note = f"DNS gives {', '.join(ips[:MAX_IPS])}, connecting to pinned {pinned_ip}"
         plan.ips = [pinned_ip]
+    elif not ips and proxied:
+        # The proxy resolves the host, which may work where this machine cannot (Burp
+        # hostname overrides, an upstream proxy or a VPN only the proxy uses).
+        plan.note = f"{plan.host} does not resolve here, leaving it to the proxy"
+        return plan
     elif not ips:
         plan.error = f"{plan.host} does not resolve, target skipped"
         return plan

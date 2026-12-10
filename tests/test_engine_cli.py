@@ -82,6 +82,16 @@ def test_unresolvable_target_is_skipped(monkeypatch):
     assert plan.error == "nope.example.invalid does not resolve, target skipped"
 
 
+def test_unresolvable_target_is_left_to_the_proxy(monkeypatch):
+    async def fail(host, port):
+        raise OSError("NXDOMAIN")
+
+    monkeypatch.setattr(preflight, "resolve", fail)
+    plan = run(plan_target("https://only-burp-knows.example/", proxied=True))
+    assert plan.error is None
+    assert plan.note == "only-burp-knows.example does not resolve here, leaving it to the proxy"
+
+
 def test_pinned_ip_allows_unresolvable_host(monkeypatch):
     async def fail(host, port):
         raise OSError("NXDOMAIN")
@@ -460,6 +470,86 @@ def test_proxy_option_checks():
         sock.bind(("127.0.0.1", 0))
         free = sock.getsockname()[1]
     assert "nothing is listening" in cli.proxy_problem(f"http://127.0.0.1:{free}")
+
+
+def fake_machine(monkeypatch, tmp_path, version="Linux version 6.8", vendor="", product=""):
+    (tmp_path / "version").write_text(version)
+    (tmp_path / "route").write_text(
+        "Iface\tDestination\tGateway\tFlags\n"
+        "eth0\t00000000\t0170A8C0\t0003\n"  # 192.168.112.1, little-endian
+        "eth0\t0070A8C0\t00000000\t0001\n"
+    )
+    dmi = tmp_path / "dmi"
+    dmi.mkdir(exist_ok=True)
+    (dmi / "sys_vendor").write_text(vendor)
+    (dmi / "product_name").write_text(product)
+    monkeypatch.setattr(cli, "PROC_VERSION", tmp_path / "version")
+    monkeypatch.setattr(cli, "PROC_ROUTE", tmp_path / "route")
+    monkeypatch.setattr(cli, "DMI", dmi)
+
+
+def test_loopback_proxy_hint_in_wsl2(monkeypatch, tmp_path):
+    fake_machine(monkeypatch, tmp_path, version="Linux version 5.15.167.4-microsoft-standard-WSL2")
+    hint = cli.loopback_hint("127.0.0.1", 8080)
+    assert "This is WSL2" in hint and "networkingMode=mirrored" in hint
+    assert hint.endswith("--proxy http://192.168.112.1:8080")
+    assert cli.loopback_hint("192.168.112.1", 8080) is None  # only for loopback addresses
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        free = sock.getsockname()[1]
+    problem = cli.proxy_problem(f"http://127.0.0.1:{free}")
+    assert problem.startswith("nothing is listening there") and "This is WSL2" in problem
+
+
+def test_loopback_proxy_hint_in_vms(monkeypatch, tmp_path):
+    fake_machine(monkeypatch, tmp_path, vendor="innotek GmbH", product="VirtualBox")
+    assert "--proxy http://10.0.2.2:8080" in cli.loopback_hint("127.0.0.1", 8080)
+    fake_machine(monkeypatch, tmp_path, vendor="VMware, Inc.", product="VMware Virtual Platform")
+    assert "VMnet8" in cli.loopback_hint("localhost", 8080)
+    fake_machine(monkeypatch, tmp_path, vendor="Microsoft Corporation", product="Virtual Machine")
+    assert "Default Switch" in cli.loopback_hint("127.0.0.1", 8080)
+    fake_machine(monkeypatch, tmp_path, version="Linux version 4.4.0-19041-Microsoft")
+    assert cli.loopback_hint("127.0.0.1", 8080) is None  # WSL1 shares the Windows network
+    fake_machine(monkeypatch, tmp_path)
+    assert cli.loopback_hint("127.0.0.1", 8080) is None
+
+
+def test_https_proxy_that_speaks_plain_http_is_caught_at_pre_flight():
+    import socket
+    import threading
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def answer():  # a plain HTTP listener, as Burp's is
+        conn, _ = server.accept()
+        conn.recv(1024)
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        conn.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    problem = cli.proxy_problem(f"https://127.0.0.1:{port}")
+    server.close()
+    assert "does not speak TLS" in problem
+    assert f"use --proxy http://127.0.0.1:{port}" in problem
+
+
+def test_request_failure_names_the_error_and_the_proxy():
+    import httpx
+
+    from probegoblin.core.http_client import SafeClient, Scope
+
+    client = SafeClient(fast_settings(proxy="http://127.0.0.1:8080"), Scope.from_url(LOCAL))
+    text = client._failure(httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER] wrong version"))
+    assert text == (
+        "request failed: ConnectError ([SSL: WRONG_VERSION_NUMBER] wrong version) "
+        "through proxy http://127.0.0.1:8080"
+    )
+    run(client.aclose())
 
 
 def test_proxy_is_used_for_python_requests():

@@ -191,6 +191,14 @@ class SafeClient:
             transport=transport,
         )
 
+    def _failure(self, exc: Exception) -> str:
+        """The error with its message, so a proxy or TLS problem says what went wrong."""
+        detail = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else ""
+        text = f"request failed: {type(exc).__name__}" + (f" ({detail})" if detail else "")
+        if self.settings.proxy:
+            text += f" through proxy {self.settings.proxy}"
+        return text
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -312,7 +320,7 @@ class SafeClient:
                     return None, b"", False, f"timed out after {self.settings.timeout:g}s"
                 except httpx.HTTPError as exc:
                     self._log(method, str(url), "error", module)
-                    return None, b"", False, f"request failed: {type(exc).__name__}"
+                    return None, b"", False, self._failure(exc)
             self._log(method, str(url), response.status_code, module)
             if response.status_code in BACKOFF_CODES and attempt < MAX_RETRIES:
                 delay = parse_retry_after(response.headers.get("retry-after"))

@@ -191,7 +191,7 @@ def scan(
     html_path = choose_save_path(html_out, yes) if html_out else None
 
     renderer.banner()
-    plans = asyncio.run(_plan(raw_targets, settings.pinned_ip))
+    plans = asyncio.run(_plan(raw_targets, settings.pinned_ip, bool(settings.proxy)))
     unavailable = [(g, r) for g in goblins if (r := g.unavailable_reason())]
     run = [g for g in goblins if not g.unavailable_reason()]
     estimate = estimate_requests(settings) + sum(g.estimate_requests(settings) for g in run)
@@ -306,13 +306,108 @@ def proxy_problem(proxy: str) -> str | None:
     """None when something accepts connections on the proxy's port. Nothing is sent to the
     target here, so Aborted. Nothing was sent. stays true."""
     import socket
+    import ssl
 
     url = httpx.URL(proxy)
     try:
-        with socket.create_connection((url.host, url.port), timeout=3):
-            return None
+        sock = socket.create_connection((url.host, url.port), timeout=3)
     except OSError as exc:
-        return f"nothing is listening there ({exc.strerror or exc})"
+        problem = f"nothing is listening there ({exc.strerror or exc})"
+        hint = loopback_hint(url.host, url.port)
+        return f"{problem}\n{hint}" if hint else problem
+    with sock:
+        if url.scheme != "https":
+            return None
+        # https:// means TLS to the proxy itself. Burp's listener is plain HTTP, even for
+        # HTTPS targets, so this is the usual mistake. A handshake sends nothing to the target.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            with context.wrap_socket(sock, server_hostname=url.host):
+                return None
+        except (OSError, ssl.SSLError):
+            return (
+                "the proxy does not speak TLS. Burp and most proxies listen on plain HTTP, "
+                f"also for HTTPS targets: use --proxy http://{url.host}:{url.port}"
+            )
+
+
+# Where to look when a loopback proxy is not there: Burp is often on the Windows side.
+PROC_VERSION = Path("/proc/version")
+PROC_ROUTE = Path("/proc/net/route")
+DMI = Path("/sys/class/dmi/id")
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def default_gateway() -> str | None:
+    """The default route's gateway, from /proc/net/route (in WSL2, the Windows host)."""
+    import socket
+    import struct
+
+    for line in _read(PROC_ROUTE).splitlines()[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == "00000000":
+            try:
+                return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+            except (ValueError, struct.error):
+                return None
+    return None
+
+
+def platform_kind() -> str:
+    """wsl2, virtualbox, vmware, hyperv, or "" when none of those."""
+    version = _read(PROC_VERSION).lower()
+    if "microsoft" in version:
+        # WSL1 shares the Windows network, so 127.0.0.1 already reaches Burp there.
+        return "wsl2" if ("wsl2" in version or "microsoft-standard" in version) else ""
+    product = f"{_read(DMI / 'sys_vendor')} {_read(DMI / 'product_name')}".lower()
+    if "virtualbox" in product or "innotek" in product:
+        return "virtualbox"
+    if "vmware" in product:
+        return "vmware"
+    if "microsoft" in product and "virtual machine" in product:
+        return "hyperv"
+    return ""
+
+
+def loopback_hint(host: str, port: int) -> str | None:
+    """Why 127.0.0.1 may not be Burp, when ProbeGoblin runs in WSL2 or a VM."""
+    if host not in ("localhost", "::1") and not host.startswith("127."):
+        return None
+    kind = platform_kind()
+    if kind == "wsl2":
+        gateway = default_gateway() or "<Windows host IP>"
+        return (
+            "This is WSL2, where 127.0.0.1 is WSL's own loopback, not Windows where Burp "
+            "listens. Either set networkingMode=mirrored under [wsl2] in "
+            "%UserProfile%\\.wslconfig and run wsl --shutdown, or bind Burp's listener to "
+            f"All interfaces, allow inbound TCP {port} in the Windows firewall and use "
+            f"--proxy http://{gateway}:{port}"
+        )
+    if kind == "virtualbox":
+        return (
+            "This looks like a VirtualBox VM. If Burp runs on the host and the VM uses NAT, "
+            f"use --proxy http://10.0.2.2:{port} (VirtualBox maps it to the host's 127.0.0.1)."
+        )
+    if kind in ("vmware", "hyperv"):
+        name, adapter = (
+            ("VMware", "the VMnet8 adapter (NAT)")
+            if kind == "vmware"
+            else ("Hyper-V", "vEthernet (Default Switch)")
+        )
+        return (
+            f"This looks like a {name} VM. If Burp runs on the host, bind its listener to "
+            f"All interfaces, allow inbound TCP {port} in the host firewall, and use the "
+            f"host's IP on {adapter} (ipconfig on Windows): --proxy http://<that IP>:{port}"
+        )
+    return None
 
 
 def run_extras(settings: Settings) -> list[tuple[str, str]]:
@@ -330,8 +425,8 @@ def run_extras(settings: Settings) -> list[tuple[str, str]]:
     return extras
 
 
-async def _plan(raw_targets: list[str], pinned_ip: str | None):
-    return list(await asyncio.gather(*(plan_target(t, pinned_ip) for t in raw_targets)))
+async def _plan(raw_targets: list[str], pinned_ip: str | None, proxied: bool = False):
+    return list(await asyncio.gather(*(plan_target(t, pinned_ip, proxied) for t in raw_targets)))
 
 
 class StepTime(ProgressColumn):

@@ -103,7 +103,17 @@ probegoblin scan https://example.com --proxy http://127.0.0.1:8080
 
 - Every ProbeGoblin request, the browser stage, wafw00f and whatweb then show in Burp's HTTP history, ready to send to Repeater.
 - testssl does not go through Burp, so the TLS results are the server's, not Burp's certificate.
+- Use `http://` for the proxy even when the target is HTTPS: Burp's listener is plain HTTP. `--proxy https://...` against Burp stops at pre-flight with that advice.
+- You do not need to install Burp's CA certificate: ProbeGoblin does not check certificates on proxied traffic. Burp's event log may show a few "client failed to negotiate a TLS connection" lines from the browser's first attempts; they are harmless.
 - If nothing is listening on that address, the scan stops at pre-flight before anything is sent.
+- Burp on Windows, ProbeGoblin in WSL2 or a VM: `127.0.0.1` there is not Windows, so it will not reach Burp. When nothing answers on a loopback address, pre-flight says what to use instead:
+    - WSL2: set `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown` (then `127.0.0.1` works), or bind Burp's listener to All interfaces, allow inbound TCP 8080 in the Windows firewall and use the Windows host IP it prints.
+    - VirtualBox with NAT: `--proxy http://10.0.2.2:8080`, no Burp or firewall change needed.
+    - VMware or Hyper-V: bind Burp to All interfaces, allow inbound TCP 8080, and use the host's IP on `VMnet8` or `vEthernet (Default Switch)` from `ipconfig`.
+    - Check from inside first: `curl -x http://<address>:8080 -I http://example.com` should show in Burp's history.
+- A hostname that does not resolve on your machine is left for Burp to resolve (for example a Burp hostname resolution override or an upstream proxy), with a note in pre-flight.
+- whatweb cannot open HTTPS targets through any proxy (a whatweb bug, "SSL session is not started yet"), so its second-opinion table is NOT ASSESSED with that reason. The rest of TechnologyGoblin is unaffected.
+- A request that fails says why and through which proxy, for example `request failed: ConnectError (...) through proxy http://127.0.0.1:8080`.
 - `--ip` cannot be used with `--proxy`. To test a specific IP through Burp, add the hostname and IP under Settings > Network > Connections > Hostname resolution overrides, then run without `--ip`.
 
 ### Login page at an unusual path

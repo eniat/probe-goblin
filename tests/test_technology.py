@@ -136,3 +136,13 @@ def test_parse_whatweb_fixture():
 def test_parse_whatweb_line_format():
     text = '[\n{"target":"a","plugins":{"X":{}}},\n{"target":"b","plugins":{}}\n]'
     assert len(parse_whatweb(text)) == 2
+
+
+def test_whatweb_error_through_a_proxy_is_explained():
+    from probegoblin.modules.technology import whatweb_error
+
+    out = "ERROR Opening: https://shop.example.com - SSL session is not started yet\n"
+    reason = whatweb_error(out, proxied=True)
+    assert reason.startswith("whatweb could not open the target: SSL session is not started yet")
+    assert "cannot reach HTTPS targets through a proxy" in reason
+    assert whatweb_error("", proxied=True) == "could not parse whatweb output"
