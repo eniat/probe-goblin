@@ -200,6 +200,36 @@ def test_only_allowed_hosts(client):
 def test_unreachable_source_is_reported_and_others_continue(client):
     respx.post("https://api.osv.dev/v1/querybatch").mock(side_effect=httpx.ConnectError("down"))
     respx.get("https://registry.npmjs.org/jquery").respond(json=load("npm_jquery.json"))
+    respx.get(url__startswith="https://api.first.org/").mock(side_effect=httpx.ConnectError("x"))
+    respx.get(url__startswith="https://www.cisa.gov/").mock(side_effect=httpx.ConnectError("x"))
     report = run(lookup.libraries(client, [("jquery", "1.12.4")], {}, ["jquery"]))
     assert any("OSV" in note for note in report.notes)
     assert report.info_by_name["jquery"].latest == "4.1.0"
+
+
+@respx.mock
+def test_retirejs_is_the_offline_fallback_when_no_source_answers(client):
+    respx.post("https://api.osv.dev/v1/querybatch").mock(side_effect=httpx.ConnectError("down"))
+    respx.get(url__startswith="https://registry.npmjs.org/").mock(
+        side_effect=httpx.ConnectError("down")
+    )
+    respx.get(url__startswith="https://api.first.org/").mock(side_effect=httpx.ConnectError("x"))
+    respx.get(url__startswith="https://www.cisa.gov/").mock(side_effect=httpx.ConnectError("x"))
+    report = run(lookup.libraries(client, [("jquery", "1.8.3"), ("alpinejs", "3.0.0")], {}, []))
+    jquery = report.libraries[("jquery", "1.8.3")]
+    assert jquery.checked == "offline"
+    cves = {c for v in jquery.vulns for c in v.cves}
+    assert {"CVE-2012-6708", "CVE-2015-9251", "CVE-2019-11358", "CVE-2020-11023"} <= cves
+    assert "CVE-2020-11022" not in cves  # RetireJS starts that range at 1.12.0
+    assert all(v.sources == ["RetireJS (offline)"] for v in jquery.vulns)
+    assert report.libraries[("alpinejs", "3.0.0")].checked is None  # RetireJS has no data
+    assert any("RetireJS data bundled with ProbeGoblin" in n for n in report.notes)
+    assert "No CVE check for alpinejs: no source could be reached" in report.notes
+
+
+@respx.mock
+def test_osv_answering_marks_versions_checked_online(client):
+    respx.post("https://api.osv.dev/v1/querybatch").respond(json={"results": [{}]})
+    report = run(lookup.libraries(client, [("jquery", "1.8.3")], {}, []))
+    lib = report.libraries[("jquery", "1.8.3")]
+    assert lib.checked == "online" and lib.vulns == []

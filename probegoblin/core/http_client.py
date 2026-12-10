@@ -349,12 +349,20 @@ class SafeClient:
             size = 0
             truncated = False
             if method != "HEAD":
+                full = False
                 async for chunk in response.aiter_bytes():
+                    if full:
+                        # The body filled the limit exactly; any more data means it was cut.
+                        truncated = bool(chunk)
+                        if truncated:
+                            break
+                        continue
                     chunks.append(chunk)
                     size += len(chunk)
-                    if size >= limit:
-                        truncated = size > limit
+                    if size > limit:
+                        truncated = True
                         break
+                    full = size == limit
             return response, b"".join(chunks)[:limit], truncated
         finally:
             await response.aclose()

@@ -276,6 +276,47 @@ def test_retire_ignores_a_banner_paired_with_the_next_modules_version():
 
 
 @respx.mock
+def test_lookups_down_use_retirejs_and_never_claim_a_clean_result():
+    respx.post("https://api.osv.dev/v1/querybatch").mock(side_effect=httpx.ConnectError("down"))
+    respx.get(url__startswith="https://registry.npmjs.org/").mock(
+        side_effect=httpx.ConnectError("down")
+    )
+    respx.get(url__startswith="https://endoflife.date/").mock(side_effect=httpx.ConnectError("x"))
+    respx.get(url__startswith="https://api.first.org/").mock(side_effect=httpx.ConnectError("x"))
+    respx.get(url__startswith="https://www.cisa.gov/").mock(side_effect=httpx.ConnectError("x"))
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={
+            "jQuery": {"version": "1.8.3", "expression": "jQuery.fn.jquery"},
+            "Alpine.js": {"version": "3.0.0", "expression": "Alpine.version"},
+        },
+    )
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    result = run(JSGoblin().run(ctx))
+    table = {row[0]: row for row in result.tables[0].rows}
+    assert table["jQuery"][5].startswith("7: ") and table["jQuery"][5].endswith(
+        "(RetireJS offline)"
+    )
+    issue = [f for f in result.findings if f.title == "jQuery 1.8.3 has known vulnerabilities"][0]
+    assert issue.status == Status.MEDIUM
+    assert "RetireJS (offline)" in issue.observed
+    assert "bundled with ProbeGoblin" in issue.why_it_matters
+    assert all("retirejs:" not in ref for ref in issue.references)
+    # No source knows Alpine.js: never "0" or "no known vulnerability matched".
+    assert table["Alpine.js"][5] == "? (lookup failed)"
+    assert "CVEs not checked" in table["Alpine.js"][6]
+    alpine = [f for f in result.findings if f.title == "Alpine.js 3.0.0"][0]
+    assert alpine.status == Status.NOT_ASSESSED
+    assert "not checked" in alpine.observed
+    lookups = [f for f in result.findings if f.title == "Vulnerability lookups"]
+    assert len(lookups) == 1  # one finding, a line per source
+    assert lookups[0].observed.count("\n") >= 2
+
+
+@respx.mock
 def test_filename_alone_never_gives_a_version():
     intel_routes()
     plain = make_page(

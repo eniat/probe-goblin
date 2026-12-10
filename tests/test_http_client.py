@@ -278,6 +278,39 @@ def test_response_size_limit():
     assert page.truncated
 
 
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, *chunks: bytes):
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+@respx.mock
+def test_body_ending_exactly_at_the_limit_with_more_to_come_is_truncated():
+    respx.get(TARGET).mock(return_value=httpx.Response(200, stream=Chunks(b"a" * 1000, b"b")))
+
+    async def go():
+        async with client() as c:
+            return await c.fetch(TARGET, max_bytes=1000)
+
+    page = run(go())
+    assert len(page.body) == 1000 and page.truncated
+
+
+@respx.mock
+def test_body_exactly_at_the_limit_and_complete_is_not_truncated():
+    respx.get(TARGET).mock(return_value=httpx.Response(200, stream=Chunks(b"a" * 1000)))
+
+    async def go():
+        async with client() as c:
+            return await c.fetch(TARGET, max_bytes=1000)
+
+    page = run(go())
+    assert len(page.body) == 1000 and not page.truncated
+
+
 @respx.mock
 def test_server_cookies_are_not_replayed():
     respx.get(f"{TARGET}a").respond(200, headers={"Set-Cookie": "sid=abc; Path=/"})

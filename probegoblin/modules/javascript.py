@@ -189,8 +189,10 @@ class JSGoblin(Goblin):
                     rows=rows,
                 )
             )
-        for note in intel.notes:
-            result.findings.append(self.not_assessed(ctx.target, "Vulnerability lookups", note))
+        if intel.notes:  # one finding, a line per source
+            result.findings.append(
+                self.not_assessed(ctx.target, "Vulnerability lookups", "\n".join(intel.notes))
+            )
         result.findings.extend(self._sri(ctx))
         result.findings.extend(await self._dangling(ctx))
         result.findings.extend(self._coverage(ctx))
@@ -444,13 +446,24 @@ class JSGoblin(Goblin):
             check = lib.checks.get(version)
             if check is not None and not check.confirmed:
                 statuses.append("Unconfirmed")
+            # online, offline (bundled RetireJS), None (nothing answered) or "n/a" (no lookup)
+            cves_from = record.checked if record is not None else "n/a"
+            if cves_from is None:
+                statuses.append("CVEs not checked")
             source = lib.files.get(version) or lib.sources.get(version, ctx.target)
-            cve_cell = (
-                f"{len(vulns)}: "
-                + ", ".join(v.label + (" (KEV)" if v.kev else "") for v in vulns[:3])
-                if vulns
-                else ("0" if record and lib.npm and not lib.no_lookup else "-")
-            )
+            offline = " (RetireJS offline)" if cves_from == "offline" else ""
+            if vulns:
+                cve_cell = (
+                    f"{len(vulns)}: "
+                    + ", ".join(v.label + (" (KEV)" if v.kev else "") for v in vulns[:3])
+                    + offline
+                )
+            elif cves_from == "n/a":
+                cve_cell = "-"
+            elif cves_from is None:
+                cve_cell = "? (lookup failed)"
+            else:
+                cve_cell = "0" + offline
             shown = version + (" (versions disagree)" if disagree else "")
             rows.append(
                 [
@@ -465,7 +478,9 @@ class JSGoblin(Goblin):
                 ]
             )
             out.extend(
-                self._findings(ctx, lib, version, vulns, eol, outdated, latest, source, check)
+                self._findings(
+                    ctx, lib, version, vulns, eol, outdated, latest, source, check, cves_from
+                )
             )
         return out
 
@@ -513,6 +528,7 @@ class JSGoblin(Goblin):
         latest: str | None,
         source: str,
         check: Check | None = None,
+        cves_from: str | None = "online",
     ) -> list[Finding]:
         reproduce = self._reproduce(ctx, lib, version, source)
         method = lib.method(version)
@@ -524,6 +540,14 @@ class JSGoblin(Goblin):
             "check. Confirm the version with the reproduce steps; if it matches, report at {level}."
         )
         confirm_step = "Confirm the version with the reproduce steps before reporting."
+        # What a clean result means depends on whether anything checked this version.
+        no_match = {
+            "online": "No known vulnerability matched",
+            "offline": "No known vulnerability matched in the RetireJS data bundled with "
+            "ProbeGoblin (offline, as no online source could be reached)",
+            None: "Known vulnerabilities were not checked, as no vulnerability source could be "
+            "reached",
+        }.get(cves_from, "No known vulnerability matched")
         if vulns:
             lines = []
             for vuln in sorted(vulns, key=lambda v: -(v.cvss_score or 0))[:MAX_CVES_SHOWN]:
@@ -555,6 +579,11 @@ class JSGoblin(Goblin):
                 "each issue is exploitable depends on how the library is used. Rated "
                 "from the highest CVSS score or advisory severity listed."
             )
+            if cves_from == "offline":
+                why += (
+                    " These come from the RetireJS data bundled with ProbeGoblin, as no online "
+                    "source could be reached, and may miss newer advisories."
+                )
             if not confirmed:
                 why += " " + unconfirmed_why.format(level=level.name)
             out.append(
@@ -577,16 +606,17 @@ class JSGoblin(Goblin):
                         "Check whether the application uses the affected functions before "
                         "reporting each CVE as exploitable."
                     ],
-                    references=[f"https://osv.dev/vulnerability/{v.id}" for v in vulns[:3]],
+                    references=[
+                        f"https://osv.dev/vulnerability/{v.id}"
+                        for v in vulns
+                        if not v.id.startswith("retirejs:")
+                    ][:3],
                 )
             )
         elif outdated or (eol and eol.startswith("EOL")):
             end_of_life = bool(eol and eol.startswith("EOL"))
             level = Status.LOW if end_of_life else Status.INFO
-            why = (
-                "No known vulnerability matched, but older releases miss fixes and stop "
-                "receiving security updates."
-            )
+            why = f"{no_match}. Older releases miss fixes and stop receiving security updates."
             status = level
             if not confirmed and level != Status.INFO:
                 status = Status.MANUAL_CHECK
@@ -606,13 +636,27 @@ class JSGoblin(Goblin):
                     manual_steps=[] if status != Status.MANUAL_CHECK else [confirm_step],
                 )
             )
+        elif cves_from is None:
+            # Not a pass: nothing could say whether this version is vulnerable.
+            out.append(
+                self.finding(
+                    title=f"{lib.name} {version}",
+                    status=Status.NOT_ASSESSED,
+                    affected_url=source,
+                    observed=f"Not assessed: detected by {method}; {no_match[0].lower()}"
+                    + no_match[1:]
+                    + "".join(f"\n{line}" for line in seen),
+                    why_it_matters="This check did not run, so the result is unknown.",
+                    reproduce=reproduce,
+                )
+            )
         else:
             out.append(
                 self.finding(
                     title=f"{lib.name} {version}",
                     status=Status.OK,
                     affected_url=source,
-                    observed=f"Detected by {method}; no known vulnerability matched"
+                    observed=f"Detected by {method}; {no_match[0].lower()}{no_match[1:]}"
                     + "".join(f"\n{line}" for line in seen),
                     why_it_matters="Check passed.",
                 )

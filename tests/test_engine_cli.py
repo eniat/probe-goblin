@@ -561,3 +561,13 @@ def test_proxy_is_used_for_python_requests():
     assert type(transport).__name__ == "AsyncHTTPTransport"
     assert transport._pool._proxy_url.port == 8080
     run(client.aclose())
+
+
+def test_shipped_config_follows_the_installed_version_for_the_user_agent():
+    from pathlib import Path
+
+    from probegoblin import __version__
+    from probegoblin.core.config import load_settings
+
+    shipped = Path(__file__).parent.parent / "config" / "probegoblin.toml"
+    assert load_settings(shipped).user_agent == f"ProbeGoblin/{__version__}"

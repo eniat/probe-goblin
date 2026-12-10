@@ -177,3 +177,62 @@ def scan_content(url: str, text: str, raw: bytes | None = None) -> list[StaticHi
             StaticHit(known[0], known[1], known[2], METHODS["hashes"], url, f"SHA-1 {digest}")
         )
     return hits
+
+
+# Offline vulnerability data: the same RetireJS file, used when the online sources fail.
+
+OFFLINE_SOURCE = "RetireJS (offline)"
+
+
+@lru_cache(maxsize=1)
+def _by_npm() -> dict[str, list[tuple[str, dict]]]:
+    data = json.loads(datafiles.read_text("retirejs/jsrepository.json"))
+    out: dict[str, list[tuple[str, dict]]] = {}
+    for library, entry in data.items():
+        if library == "retire-example" or not entry.get("vulnerabilities"):
+            continue
+        npm = entry.get("npmname") or NPM_NAMES.get(library, library)
+        if npm:
+            out.setdefault(npm, []).append((library, entry))
+    return out
+
+
+def knows(npm: str) -> bool:
+    """RetireJS has vulnerability data for this package."""
+    return npm in _by_npm()
+
+
+def vulnerabilities(npm: str, version: str) -> list:
+    """RetireJS advisories whose range covers this version, as OSV-style records."""
+    from probegoblin.intelligence import versions
+    from probegoblin.intelligence.osv import Vuln
+
+    found: list[Vuln] = []
+    for library, entry in _by_npm().get(npm, []):
+        for index, item in enumerate(entry["vulnerabilities"]):
+            low, high = item.get("atOrAbove"), item.get("below")
+            above = versions.compare(version, low) if low else 0
+            below = versions.compare(version, high) if high else -1
+            if above is None or below is None or above < 0 or below >= 0:
+                continue  # outside the range, or a version that cannot be compared
+            ids = item.get("identifiers") or {}
+            cves = list(ids.get("CVE") or [])
+            key = ids.get("githubID") or (cves[0] if cves else f"retirejs:{library}:{index}")
+            if any(key in v.keys or set(cves) & v.keys for v in found):
+                continue
+            affected = " ".join(
+                part for part in (f">={low}" if low else "", f"<{high}" if high else "") if part
+            )
+            found.append(
+                Vuln(
+                    id=key,
+                    cves=cves,
+                    summary=(ids.get("summary") or "").strip(),
+                    affected=affected or "all versions",
+                    # A "below" of 2.999.999 means no fixed release (end of life).
+                    fixed=high if high and "999" not in high else None,
+                    severity=(item.get("severity") or "").upper() or None,
+                    sources=[OFFLINE_SOURCE],
+                )
+            )
+    return found

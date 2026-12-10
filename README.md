@@ -361,6 +361,9 @@ Requests are extra Python requests beyond the shared page store.
 - webpack license files: when a bundle says `For license information please see main.js.LICENSE.txt`, that file is fetched (up to 10) and scanned, as it holds the banners minification removed from the bundle.
 - `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, scripts that returned an HTML page instead (a login redirect or an app's catch-all page), and discovery that stopped before scripts were fetched.
 - For each library: detected version and method, latest version and release date (npm), end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
+- When no online source answers (a client network with restricted outbound access, for example), CVEs come from the RetireJS data bundled with ProbeGoblin, marked `RetireJS (offline)` in the table and in each finding. Levels then come from RetireJS's own low, medium and high ratings, as it has no CVSS scores, and newer advisories may be missing.
+- When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
+- Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
 - A filename alone never gives a version: the library shows `Unknown`.
 - A version taken from a URL path (for example `/static/3.1.0/lodash.min.js`) gives way to the file's own banner when they disagree.
 - A banner paired with a version from the next bundled module (a webpack module boundary between them) is ignored.
@@ -433,7 +436,7 @@ Environment variables only; never written to output or files.
 ## Configuration
 
 - Defaults: `config/probegoblin.toml` in this repository. Copy it to `~/.config/probegoblin/probegoblin.toml` to change them, or pass `--config <file>`.
-- Covers rate, concurrency, request cap, timeouts, size limits, JS file limit, tool time limits, User-Agent (default `ProbeGoblin/<version>`), extra headers, known paths, disclosure paths, the never-request word list and the browser page limit.
+- Covers rate, concurrency, request cap, timeouts, size limits, JS file limit, tool time limits, User-Agent (default `ProbeGoblin/<version>`, following the installed version unless `user_agent` is set), extra headers, known paths, disclosure paths, the never-request word list and the browser page limit.
 - CLI options override the file.
 - `PROBEGOBLIN_CHROMIUM=/path/to/chrome` uses a specific Chromium instead of Playwright's.
 
