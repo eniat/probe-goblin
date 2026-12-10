@@ -6,3 +6,16 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# Coverage and type checking
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+
+# Delivered update archives
+*.zip
