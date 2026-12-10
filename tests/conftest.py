@@ -115,3 +115,19 @@ def no_real_dns(monkeypatch):
 
 
 FAKE_DNS: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def no_second_browser(monkeypatch):
+    """JSGoblin's second look never starts Chromium in tests; a test can set RELOADED."""
+    from probegoblin.modules import javascript
+
+    RELOADED.clear()
+
+    async def fake(ctx, urls):
+        return RELOADED[0] if RELOADED else None
+
+    monkeypatch.setattr(javascript, "reload_pages", fake)
+
+
+RELOADED: list = []

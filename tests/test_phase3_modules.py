@@ -102,6 +102,26 @@ def test_tls_levels_and_private_ca():
     )
 
 
+def test_tls_beast_is_one_finding_with_its_cbc_ciphers():
+    items = [
+        tls_module.Item("BEAST_CBC_SSL3", "a/192.0.2.1", "MEDIUM", "AES128-SHA"),
+        tls_module.Item("BEAST_CBC_TLS1", "a/192.0.2.1", "MEDIUM", "AES128-SHA AES256-SHA"),
+        tls_module.Item("BEAST", "a/192.0.2.1", "LOW", "VULNERABLE -- but also supports higher"),
+    ]
+    found = TLSGoblin()._findings(landing_ctx(), items)
+    beast = [f for f in found if "BEAST" in f.title]
+    assert len(beast) == 1
+    assert beast[0].title == "Vulnerabilities: BEAST"
+    assert beast[0].status == Status.LOW
+    assert beast[0].observed.splitlines()[1:] == [
+        "CBC ciphers on SSLv3: AES128-SHA",
+        "CBC ciphers on TLS 1.0: AES128-SHA AES256-SHA",
+    ]
+    # Without a verdict the CBC lists still show, so nothing is lost.
+    alone = TLSGoblin()._findings(landing_ctx(), items[1:2])
+    assert [f.title for f in alone] == ["Vulnerabilities: BEAST CBC ciphers (TLS1)"]
+
+
 def test_tls_table_is_coloured_and_grouped(tmp_path, monkeypatch):
     fixture = FIXTURES / "testssl" / "selfsigned.json"
     fake_tool(tmp_path, monkeypatch, tls_module, "testssl", f'cp "{fixture}" "$2"\n')

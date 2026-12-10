@@ -464,8 +464,13 @@ class TLSGoblin(Goblin):
         seen: set[tuple[str, str]] = set()
         ciphers: list[Item] = []
         several_ips = len({i.ip for i in items}) > 1
+        # testssl gives BEAST as a verdict plus one BEAST_CBC_<protocol> item per protocol
+        # listing the CBC ciphers. They are one problem, so the ciphers join the verdict.
+        beast_ips = {i.ip for i in items if i.id == "BEAST"}
         for item in items:
             if item.id in SKIP:
+                continue
+            if item.id.startswith("BEAST_CBC_") and item.ip in beast_ips:
                 continue
             group = group_of(item.id)
             if group is None:
@@ -481,6 +486,8 @@ class TLSGoblin(Goblin):
             observed = f"testssl {item.severity}: {item.finding}"
             if item.ip and several_ips:
                 observed += f" ({item.ip.split('/')[-1]})"
+            if item.id == "BEAST":
+                observed += _beast_ciphers(items, item.ip)
             if item.severity == "WARN":
                 out.append(
                     self.finding(
@@ -587,6 +594,17 @@ class TLSGoblin(Goblin):
                 ],
             )
         ]
+
+
+def _beast_ciphers(items: list[Item], ip: str) -> str:
+    """The CBC ciphers testssl lists per protocol for BEAST, one line each."""
+    lines = []
+    for item in items:
+        if item.id.startswith("BEAST_CBC_") and item.ip == ip and item.finding:
+            protocol = item.id.removeprefix("BEAST_CBC_")
+            name = LABELS.get(protocol, protocol.replace("SSL3", "SSLv3"))
+            lines.append(f"\nCBC ciphers on {name}: {item.finding}")
+    return "".join(lines)
 
 
 def _rank(severity: str) -> int:

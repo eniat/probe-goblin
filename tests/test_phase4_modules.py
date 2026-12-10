@@ -17,7 +17,7 @@ from probegoblin.modules import _retire
 from probegoblin.modules.clickjack import ClickjackGoblin
 from probegoblin.modules.javascript import JSGoblin
 from probegoblin.modules.technology import TechnologyGoblin
-from tests.conftest import FIXTURES, TARGET, fast_settings, make_ctx, make_page, run
+from tests.conftest import FIXTURES, RELOADED, TARGET, fast_settings, make_ctx, make_page, run
 
 INTEL = FIXTURES / "intel"
 JS = FIXTURES / "js"
@@ -126,6 +126,23 @@ def intel_routes():
     respx.get(url__startswith="https://www.cisa.gov/").respond(json=load("kev.json"))
 
 
+def browser_data(lodash="4.17.15"):
+    return BrowserData(
+        pages=[
+            BrowserPage(
+                url=TARGET,
+                final_url=TARGET,
+                status=200,
+                runtime={
+                    "jQuery": {"version": "1.12.4", "expression": "jQuery.fn.jquery"},
+                    "Lodash": {"version": lodash, "expression": "_.VERSION"},
+                    "Select2": {"version": None, "expression": None},
+                },
+            )
+        ]
+    )
+
+
 @respx.mock
 def test_jsgoblin_runtime_static_and_intel():
     intel_routes()
@@ -137,20 +154,13 @@ def test_jsgoblin_runtime_static_and_intel():
     )
     ctx = make_ctx([make_page(TARGET, source="landing"), jquery_js])
     ctx.store.js = [jquery_js]
-    ctx.browser = BrowserData(
-        pages=[
-            BrowserPage(
-                url=TARGET,
-                final_url=TARGET,
-                status=200,
-                runtime={
-                    "jQuery": {"version": "1.12.4", "expression": "jQuery.fn.jquery"},
-                    "Lodash": {"version": "4.17.15", "expression": "_.VERSION"},
-                    "Select2": {"version": None, "expression": None},
-                },
-            )
-        ]
+    respx.get(f"{TARGET}static/jquery-1.12.4.min.js").respond(
+        200,
+        text=(JS / "fake_jquery.js").read_text(),
+        headers={"Content-Type": "application/javascript"},
     )
+    ctx.browser = browser_data()
+    RELOADED.append(browser_data())  # the second visit sees the same
     result = run(JSGoblin().run(ctx))
     table = {row[0]: row for row in result.tables[0].rows}
     assert table["jQuery"][1] == "1.12.4"
@@ -159,11 +169,110 @@ def test_jsgoblin_runtime_static_and_intel():
     assert "Outdated" in table["jQuery"][6] and "Known vulnerability" in table["jQuery"][6]
     assert table["Lodash"][2] == "runtime"
     assert table["Select2"][1] == "Unknown"
+    assert "Unconfirmed" not in table["jQuery"][6]
     issue = [f for f in result.findings if f.title == "jQuery 1.12.4 has known vulnerabilities"][0]
+    assert issue.status == Status.MEDIUM
     assert "CVE-2020-11022" in issue.observed and "fixed in 3.5.0" in issue.observed
+    assert "Confirmed: Runtime: jQuery.fn.jquery returned 1.12.4 again" in issue.observed
+    assert "Confirmed: Version banner found again" in issue.observed
+    assert issue.reproduce[0].startswith(f"Open {TARGET} in a private window")
+    assert issue.reproduce[1].startswith(
+        f"curl -s '{TARGET}static/jquery-1.12.4.min.js' | grep -oF"
+    )
     assert "EPSS 0.992" in issue.observed
     unknown = [f for f in result.findings if f.title == "Select2: version unknown"][0]
     assert "CVE check not possible: version unknown" in unknown.why_it_matters
+
+
+@respx.mock
+def test_unconfirmed_library_is_a_manual_check():
+    intel_routes()
+    body = (JS / "fake_jquery.js").read_text()
+    jquery_js = make_page(
+        f"{TARGET}static/app.js",
+        headers=[("Content-Type", "application/javascript")],
+        body=body,
+        source="js",
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), jquery_js])
+    ctx.store.js = [jquery_js]
+    # Served differently the second time: no jQuery banner any more.
+    respx.get(f"{TARGET}static/app.js").respond(
+        200, text="var a=1;", headers={"Content-Type": "application/javascript"}
+    )
+    ctx.browser = browser_data()
+    RELOADED.append(BrowserData(pages=[BrowserPage(url=TARGET, final_url=TARGET, runtime={})]))
+    result = run(JSGoblin().run(ctx))
+    table = {row[0]: row for row in result.tables[0].rows}
+    assert "Unconfirmed" in table["jQuery"][6]
+    issue = [f for f in result.findings if f.title == "jQuery 1.12.4 has known vulnerabilities"][0]
+    assert issue.status == Status.MANUAL_CHECK
+    assert "Unconfirmed: the detection could not be reproduced" in issue.observed
+    assert f"Not confirmed: Version banner not found again in {TARGET}static/app.js" in (
+        issue.observed
+    )
+    assert "Not confirmed: Runtime: jQuery not found on a second visit" in issue.observed
+    assert "Not raised at MEDIUM" in issue.why_it_matters
+    assert issue.manual_steps[0].startswith("Confirm the version")
+    # The command shows exactly what matched the first time.
+    assert "| grep -oF '/*! jQuery v1.12.4" in issue.reproduce[-1]
+
+
+@respx.mock
+def test_runtime_version_changing_on_a_second_visit_is_unconfirmed():
+    intel_routes()
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    ctx.browser = browser_data()
+    RELOADED.append(browser_data(lodash="1.13.6"))
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "Lodash"][0]
+    assert "Unconfirmed" in row[6]
+    found = [f for f in result.findings if f.title.startswith("Lodash 4.17.15")][0]
+    assert "Not confirmed: Runtime: _.VERSION returned 1.13.6 on a second visit" in found.observed
+    assert "typeof _.runInContext should not be 'undefined'" in found.reproduce[0]
+
+
+@respx.mock
+def test_url_path_version_gives_way_to_the_file_banner():
+    intel_routes()
+    url = f"{TARGET}static/3.1.0/lodash.min.js"
+    body = "/**\n * @license\n * Lodash <https://lodash.com/>\n */\n;(function() {\n"
+    body += "  var undefined;\n  var VERSION = '4.17.21';\n})();"
+    page = make_page(
+        url, headers=[("Content-Type", "application/javascript")], body=body, source="js"
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), page])
+    ctx.store.js = [page]
+    respx.get(url).respond(200, text=body, headers={"Content-Type": "application/javascript"})
+    result = run(JSGoblin().run(ctx))
+    rows = [r for r in result.tables[0].rows if r[0].lower() == "lodash"]
+    assert [r[1] for r in rows] == ["4.17.21"]  # not 3.1.0 from the folder name
+
+
+@respx.mock
+def test_url_only_version_is_unconfirmed():
+    intel_routes()
+    url = f"{TARGET}static/3.1.0/lodash.min.js"
+    page = make_page(
+        url, headers=[("Content-Type", "application/javascript")], body="var a;", source="js"
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), page])
+    ctx.store.js = [page]
+    respx.get(url).respond(200, text="var a;", headers={"Content-Type": "application/javascript"})
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0].lower() == "lodash"][0]
+    assert row[1] == "3.1.0" and "Unconfirmed" in row[6]
+    found = [f for f in result.findings if f.title.lower().startswith("lodash 3.1.0")][0]
+    assert "Version is from the URL path only" in found.observed
+    assert found.status in (Status.MANUAL_CHECK, Status.INFO)
+
+
+def test_retire_ignores_a_banner_paired_with_the_next_modules_version():
+    bundle = (
+        "/** @license Lodash <https://lodash.com/> */ /***/ }),\n"
+        '/***/ "./src/x.js": function(){ var VERSION = "2.2.0"; }'
+    )
+    assert not [h for h in _retire.scan_content("x.js", bundle) if h.npm == "lodash"]
 
 
 @respx.mock
@@ -204,9 +313,13 @@ def test_jsgoblin_reads_license_files_and_reports_unscanned_scripts():
     ]
     ctx.store.js_wanted, ctx.store.js_done = 5, True
     ctx.store.js_failed = [f"{TARGET}js/a.js (403)"]
+    respx.get(f"{TARGET}js/main.js.LICENSE.txt").respond(
+        200, text="/*! jQuery v3.5.1 | (c) JS Foundation */", headers={"Content-Type": "text/plain"}
+    )
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "jQuery"][0]
     assert row[1] == "3.5.1" and row[7].endswith("main.js.LICENSE.txt")
+    assert "Unconfirmed" not in row[6]
     gap = [f for f in result.findings if f.title == "Some JavaScript files not scanned"][0]
     assert gap.status == Status.NOT_ASSESSED
     assert gap.observed.splitlines() == [

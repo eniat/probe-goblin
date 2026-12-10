@@ -187,7 +187,7 @@ probegoblin scan -f targets.txt
 - Redirects to other hosts are recorded, never followed. The hostname is never changed (no `www.` added or removed).
 - URLs that look like actions (logout, signout, delete, remove, unsubscribe) are never requested, and are listed at the end.
 - No crawling. Roughly 40 to 170 requests per target; the pre-flight panel shows the estimate before anything is sent.
-- Browser: Chromium loads the landing page and up to three login, account or password reset pages, then frame-tests them, up to 8 page loads. No clicks, typing, scrolling or form submission. Third-party resources load as they would for a visitor.
+- Browser: Chromium loads the landing page and up to three login, account or password reset pages, then frame-tests them, up to 8 page loads. JSGoblin's second look loads the pages with runtime detections again in a fresh browser, up to 4 more. No clicks, typing, scrolling or form submission. Third-party resources load as they would for a visitor.
 - External tools run one at a time after the HTTP modules, with time limits (testssl 15 minutes, wafw00f 2 minutes, whatweb 1 minute).
 - wafw00f sends its own test requests with attack-style strings in query parameters (XSS, SQLi and path traversal patterns) to provoke a WAF. Skip it with `--skip waf` where that is not acceptable.
 - testssl.sh runs with its default checks, which make many TLS handshakes.
@@ -349,12 +349,21 @@ Requests are extra Python requests beyond the shared page store.
 - Runtime: 170 libraries read from the live page by property reads only; 125 of the expressions are verified in Chromium against the real npm packages, the rest are labelled "expression not verified".
 - Static: RetireJS signatures for CDN URLs, version banners, code signatures and file hashes, on same-host and third-party scripts. Whole files are scanned, up to `max_js_bytes`.
 - webpack license files: when a bundle says `For license information please see main.js.LICENSE.txt`, that file is fetched (up to 10) and scanned, as it holds the banners minification removed from the bundle.
-- `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, and discovery that stopped before scripts were fetched.
+- `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, scripts that returned an HTML page instead (a login redirect or an app's catch-all page), and discovery that stopped before scripts were fetched.
 - For each library: detected version and method, latest version and release date (npm), end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
 - A filename alone never gives a version: the library shows `Unknown`.
+- A version taken from a URL path (for example `/static/3.1.0/lodash.min.js`) gives way to the file's own banner when they disagree.
+- A banner paired with a version from the next bundled module (a webpack module boundary between them) is ignored.
+- Second look: every detected version is checked again the way its reproduce step does it, before it is reported.
+    - Banner, code signature and file hash: the same-host file is fetched again with the same cookies and headers, and must still match. Third-party files are checked from a second browser visit to the page that loaded them; they are never requested directly.
+    - Runtime: the page is loaded again in a fresh browser and the expression must return the same version.
+    - URL path version: confirmed only when the file's own banner agrees.
+    - Observed shows what matched the first time (`Matched in ...`), then `Confirmed:` or `Not confirmed:` for each check.
+    - A version that no check confirms is marked `Unconfirmed` in the table. Its known vulnerability and end of life findings become MANUAL CHECK with the same title, and Why says which level to report at once confirmed. Outdated stays INFO.
+    - Reproduce for a file is `curl ... | grep -oF '<matched text>'`, so it prints exactly what was matched; for runtime it says to use a private window with extensions off and the top frame selected in DevTools.
 - Third-party scripts without SRI.
 - Third-party script hosts are looked up in DNS (no request is sent to them). `Script loaded from an unregistered domain` (HIGH) when the host's domain does not exist, as anyone could register it; `Script host does not resolve` (INFO) when the domain exists but the host does not. A resolver that denies the top-level domain too is not trusted and the check is not assessed.
-- Requests: none (lookups go to the intelligence sources).
+- Requests: one per same-host script with a detected version (the second look, at most `max_js_files` plus 10 license files), and up to 4 more browser loads. Lookups go to the intelligence sources.
 - Limits:
     - A CVE is only reported when the version is inside the published affected range, but the vulnerable function may not be used.
     - Some libraries expose no version and show as present only.

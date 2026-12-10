@@ -135,7 +135,10 @@ def test_js_file_limit():
 
 @respx.mock
 def test_js_failures_and_license_files():
-    scripts = '<script src="/js/main.js"></script><script src="/js/blocked.js"></script>'
+    scripts = (
+        '<script src="/js/main.js"></script><script src="/js/blocked.js"></script>'
+        '<script src="/js/old.js"></script>'
+    )
     respx.get(TARGET).respond(200, html=f"<html>{scripts}</html>")
     respx.get(f"{TARGET}js/main.js").respond(
         200,
@@ -143,6 +146,8 @@ def test_js_failures_and_license_files():
         headers={"Content-Type": "text/javascript"},
     )
     respx.get(f"{TARGET}js/blocked.js").respond(403, text="denied")
+    respx.get(f"{TARGET}js/old.js").respond(302, headers={"Location": "/login"})
+    respx.get(f"{TARGET}login").respond(200, html="<html><form>login</form></html>")
     license_route = respx.get(f"{TARGET}js/main.js.LICENSE.txt").respond(
         200, text="/*! jQuery v3.5.1 | (c) JS Foundation */", headers={"Content-Type": "text/plain"}
     )
@@ -150,8 +155,12 @@ def test_js_failures_and_license_files():
     store = discover()
     assert license_route.called
     assert [p.url for p in store.js_licenses] == [f"{TARGET}js/main.js.LICENSE.txt"]
-    assert store.js_wanted == 2 and store.js_done
-    assert store.js_failed == [f"{TARGET}js/blocked.js (403)"]
+    assert store.js_wanted == 3 and store.js_done
+    assert store.js_failed == [
+        f"{TARGET}js/blocked.js (403)",
+        f"{TARGET}js/old.js (returned HTML, not a script)",  # a login redirect is not a script
+    ]
+    assert [p.url for p in store.js] == [f"{TARGET}js/main.js"]
 
 
 @respx.mock

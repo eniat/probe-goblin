@@ -379,6 +379,10 @@ class Discovery:
                 status = page.status if page is not None else None
                 store.js_failed.append(f"{url} ({status or 'no response'})")
                 continue
+            if page.is_html:
+                # A login redirect or an app's catch-all page, not the script it names.
+                store.js_failed.append(f"{url} (returned HTML, not a script)")
+                continue
             store.js.append(page)
             for ref in source_maps_in(page.text):
                 url = self.absolute(ref, page.final_url)

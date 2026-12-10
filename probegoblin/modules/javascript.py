@@ -3,14 +3,19 @@ latest version, end-of-life status and known vulnerabilities."""
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import shlex
 from dataclasses import dataclass, field
 
 import httpx
 
+from probegoblin.core import browser as browser_stage
 from probegoblin.core import dnscheck, jsruntime
+from probegoblin.core.browser import BrowserData
 from probegoblin.core.context import TargetContext
 from probegoblin.core.htmlparse import parse_html
+from probegoblin.core.http_client import RequestCapReachedError
 from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
@@ -30,6 +35,48 @@ def _is_ip(host: str) -> bool:
 
 
 @dataclass
+class Evidence:
+    """One sighting of a library version, kept so it can be checked again."""
+
+    method: str  # runtime, version banner, code signature, file hash, CDN URL
+    url: str  # the file, or for runtime the page as it ended up
+    detail: str  # matched text, hash or URL; for runtime the expression
+    page: str = ""  # page to load again: runtime page, or the page that loaded a script
+    fresh: str = ""  # matched text from the second fetch, used in the reproduce command
+
+
+@dataclass
+class Check:
+    """Whether a second look found the same version, and what it saw."""
+
+    confirmed: bool
+    good: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _quote(text: str) -> str:
+    """Shell quoting that stays readable: double quotes when the text holds a single quote."""
+    if "'" in text and not any(c in text for c in '"$`\\!'):
+        return f'"{text}"'
+    return shlex.quote(text)
+
+
+def _looks_html(text: str) -> bool:
+    return text.lstrip()[:15].lower().startswith(("<!doctype html", "<html"))
+
+
+async def reload_pages(ctx: TargetContext, urls: list[str]) -> BrowserData | None:
+    """Load pages again in a fresh browser, for the second look at runtime detections."""
+    if not urls or ctx.browser is None or browser_stage.unavailable_reason():
+        return None
+    stage = browser_stage.BrowserStage(ctx.target, ctx.settings, frame_test=False)
+    try:
+        return await stage.run(urls)
+    except Exception:  # a second look that fails leaves the detection unconfirmed
+        return None
+
+
+@dataclass
 class Library:
     key: str
     name: str
@@ -43,6 +90,13 @@ class Library:
     files: dict[str, str] = field(default_factory=dict)  # version -> JS file (static)
     present: bool = False
     unverified: bool = False
+    evidence: dict[str, list[Evidence]] = field(default_factory=dict)  # version -> sightings
+    checks: dict[str, Check] = field(default_factory=dict)  # version -> second look
+
+    def add(self, version: str, evidence: Evidence) -> None:
+        seen = self.evidence.setdefault(version, [])
+        if not any(e.method == evidence.method and e.url == evidence.url for e in seen):
+            seen.append(evidence)
 
     def confident_versions(self) -> list[str]:
         out = list(self.runtime)
@@ -100,6 +154,12 @@ class JSGoblin(Goblin):
     uses_browser = True
     description = "JS library versions (runtime and static), latest, EOL, CVEs and SRI"
 
+    def estimate_requests(self, settings) -> int:
+        # The second look fetches each same-host file with a detection again.
+        from probegoblin.core.discovery import MAX_LICENSE_FILES
+
+        return settings.max_js_files + MAX_LICENSE_FILES
+
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
         libs = self.collect(ctx)
@@ -107,6 +167,7 @@ class JSGoblin(Goblin):
             result.findings.append(
                 self.not_assessed(ctx.target, "Runtime library detection", ctx.browser_reason)
             )
+        await self.verify(ctx, libs)
         intel = await self.intelligence(libs)
         rows: list[list[str]] = []
         for lib in sorted(libs.values(), key=lambda item: item.name.lower()):
@@ -165,19 +226,40 @@ class JSGoblin(Goblin):
                     lib.unverified = spec.verified is False
                     if found.get("version"):
                         version = spec.normalise(found["version"])
-                        lib.runtime.setdefault(version, set()).add(found.get("expression") or "")
+                        expression = found.get("expression") or ""
+                        lib.runtime.setdefault(version, set()).add(expression)
                         lib.sources.setdefault(version, page.final_url or page.url)
+                        lib.add(
+                            version,
+                            Evidence("runtime", page.final_url or page.url, expression, page.url),
+                        )
 
-        sources: list[tuple[str, str, bytes | None]] = []
+        # (file, text, raw bytes, page that loaded it in the browser)
+        sources: list[tuple[str, str, bytes | None, str]] = []
         for page in ctx.store.js:
-            sources.append((page.final_url or page.url, page.text, page.body))
-        seen = {url for url, _, _ in sources}
+            sources.append((page.final_url or page.url, page.text, page.body, ""))
+        seen = {url for url, *_ in sources}
         if ctx.browser is not None:
             for script in ctx.browser.scripts:
-                if script.url not in seen:
-                    sources.append((script.url, script.body, None))
+                # A script request answered with a login page or the app's catch-all page.
+                if script.url not in seen and not _looks_html(script.body):
+                    sources.append((script.url, script.body, None, script.page_url))
                     seen.add(script.url)
-        urls = [url for url, _, _ in sources] + [
+        # Banners webpack moved out of bundles: the license file names each bundled library.
+        licenses = [(p.final_url or p.url, p.text, None, "") for p in ctx.store.js_licenses]
+        banners: dict[tuple[str, str], set[str]] = {}  # (library, file) -> versions in content
+        for url, text, raw, loaded_by in sources + licenses:
+            for hit in _retire.scan_content(url, text, raw):
+                lib = get(hit.npm, hit.library)
+                lib.present = True
+                lib.static.setdefault(hit.version, set()).add(hit.method)
+                lib.files.setdefault(hit.version, url)
+                lib.add(hit.version, Evidence(hit.method, url, hit.evidence, loaded_by))
+                banners.setdefault((lib.key, url), set()).add(hit.version)
+        pages = {url: loaded_by for url, _, _, loaded_by in sources}
+        for page_url, src in ctx.store.third_party_scripts:
+            pages.setdefault(src, page_url)
+        urls = [url for url, *_ in sources] + [
             src for _, src in ctx.store.third_party_scripts if src not in seen
         ]
         for url in urls:
@@ -187,18 +269,118 @@ class JSGoblin(Goblin):
                 if hit.method == "filename":
                     lib.filename.add(hit.version)
                     lib.files.setdefault("", url)
-                else:
-                    lib.static.setdefault(hit.version, set()).add(hit.method)
-                lib.files.setdefault(hit.version, url)
-        # Banners webpack moved out of bundles: the license file names each bundled library.
-        licenses = [(p.final_url or p.url, p.text, None) for p in ctx.store.js_licenses]
-        for url, text, raw in sources + licenses:
-            for hit in _retire.scan_content(url, text, raw):
-                lib = get(hit.npm, hit.library)
-                lib.present = True
+                    lib.files.setdefault(hit.version, url)
+                    continue
+                in_file = banners.get((lib.key, url))
+                if in_file and hit.version not in in_file:
+                    continue  # the file's own banner names another version: trust the file
                 lib.static.setdefault(hit.version, set()).add(hit.method)
                 lib.files.setdefault(hit.version, url)
+                lib.add(hit.version, Evidence(hit.method, url, url, pages.get(url, "")))
         return libs
+
+    # Second look: every version is checked again the way its reproduce step does it.
+
+    async def verify(self, ctx: TargetContext, libs: dict[str, Library]) -> None:
+        wanted = [(lib, v) for lib in libs.values() for v in lib.confident_versions()]
+        files: list[str] = []
+        pages: list[str] = []
+        for lib, version in wanted:
+            for ev in lib.evidence.get(version, []):
+                if ev.method == "runtime":
+                    target = pages
+                    url = ev.page
+                elif ctx.client.scope.is_target(httpx.URL(ev.url)):
+                    target, url = files, ev.url
+                else:
+                    target, url = pages, ev.page  # third party: only the page loads it
+                if url and url not in target:
+                    target.append(url)
+        fetched = await asyncio.gather(*(self._refetch(ctx, url) for url in files))
+        reloaded = await reload_pages(ctx, pages) if pages else None
+        bodies: dict[str, tuple[str, bytes | None]] = {}
+        failed: dict[str, str] = {}
+        for url, page in zip(files, fetched, strict=True):
+            if page is None:
+                failed[url] = "no response or request cap reached"
+            elif not page.ok:
+                failed[url] = f"status {page.status or 'no response'}"
+            elif page.is_html:
+                failed[url] = "returned HTML, not a script"
+            else:
+                bodies[url] = (page.text, page.body)
+        if reloaded is not None:
+            for script in reloaded.scripts:
+                if not _looks_html(script.body):
+                    bodies.setdefault(script.url, (script.body, None))
+        visits = {p.url: p for p in reloaded.pages} if reloaded is not None else {}
+        for lib, version in wanted:
+            lib.checks[version] = self._check(lib, version, bodies, failed, visits, reloaded)
+
+    async def _refetch(self, ctx: TargetContext, url: str):
+        try:
+            # follow_redirects makes it a fresh request rather than the stored copy
+            return await ctx.fetch(
+                url, self.name, follow_redirects=True, max_bytes=ctx.settings.max_js_bytes
+            )
+        except RequestCapReachedError:
+            return None
+
+    @staticmethod
+    def _check(
+        lib: Library,
+        version: str,
+        bodies: dict[str, tuple[str, bytes | None]],
+        failed: dict[str, str],
+        visits: dict,
+        reloaded: BrowserData | None,
+    ) -> Check:
+        good: list[str] = []
+        notes: list[str] = []
+        spec = next((k for k in jsruntime.libraries() if k.name == lib.name), None)
+        for ev in lib.evidence.get(version, []):
+            if ev.method == "runtime":
+                page = visits.get(ev.page)
+                if page is None:
+                    why = "browser not available" if reloaded is None else "page limit reached"
+                    notes.append(f"Runtime: {ev.page} not visited again ({why})")
+                    continue
+                again = ((page.runtime or {}).get(lib.name) or {}).get("version")
+                again = spec.normalise(again) if again and spec else again
+                if again == version:
+                    good.append(f"Runtime: {ev.detail} returned {version} again on a second visit")
+                elif again:
+                    notes.append(f"Runtime: {ev.detail} returned {again} on a second visit")
+                else:
+                    notes.append(f"Runtime: {lib.name} not found on a second visit to {ev.page}")
+                continue
+            body = bodies.get(ev.url)
+            if body is None:
+                why = failed.get(ev.url) or "not loaded again on a second visit"
+                notes.append(f"{ev.url} could not be checked again ({why})")
+                continue
+            hits = [
+                h for h in _retire.scan_content(ev.url, *body) if _key(h.npm, h.library) == lib.key
+            ]
+            same = [h for h in hits if h.version == version]
+            if ev.method == "CDN URL":
+                if same:
+                    good.append(f"File banner agrees with the URL: {same[0].evidence}")
+                    ev.fresh = same[0].evidence
+                elif hits:
+                    notes.append(f"Version is from the URL path; the file says {hits[0].version}")
+                else:
+                    notes.append(
+                        "Version is from the URL path only; the file has no version banner"
+                    )
+                continue
+            if same:
+                good.append(f"{ev.method.capitalize()} found again: {same[0].evidence}")
+                ev.fresh = same[0].evidence
+            else:
+                now = f" (it now shows {hits[0].version})" if hits else ""
+                notes.append(f"{ev.method.capitalize()} not found again in {ev.url}{now}")
+        return Check(bool(good), good, notes)
 
     async def intelligence(self, libs: dict[str, Library]) -> lookup.IntelReport:
         packages, eol, names = [], {}, []
@@ -259,6 +441,9 @@ class JSGoblin(Goblin):
                 statuses.append("EOL")
             if not statuses:
                 statuses.append("Current" if latest else "Not checked")
+            check = lib.checks.get(version)
+            if check is not None and not check.confirmed:
+                statuses.append("Unconfirmed")
             source = lib.files.get(version) or lib.sources.get(version, ctx.target)
             cve_cell = (
                 f"{len(vulns)}: "
@@ -279,21 +464,42 @@ class JSGoblin(Goblin):
                     source,
                 ]
             )
-            out.extend(self._findings(ctx, lib, version, vulns, eol, outdated, latest, source))
+            out.extend(
+                self._findings(ctx, lib, version, vulns, eol, outdated, latest, source, check)
+            )
         return out
 
     def _reproduce(self, ctx: TargetContext, lib: Library, version: str, source: str) -> list[str]:
         steps = []
-        if version in lib.runtime:
-            expression = sorted(lib.runtime[version])[0]
-            page = lib.sources.get(version, ctx.target)
-            steps.append(f"Open {page} in a browser and run in the console: {expression}")
-        file = lib.files.get(version)
-        if version in lib.static and file:
-            if ctx.client.scope.is_target(httpx.URL(file)):
-                steps.append(ctx.curl(file, "-s") + " | head -c 400")
+        evidence = lib.evidence.get(version, [])
+        runtime = next((e for e in evidence if e.method == "runtime"), None)
+        if runtime is not None:
+            expression = runtime.detail or sorted(lib.runtime.get(version, {""}))[0]
+            spec = next((k for k in jsruntime.libraries() if k.name == lib.name), None)
+            detect = spec.raw.get("detect") if spec else None
+            line = (
+                f"Open {runtime.url} in a private window with extensions off and run in the "
+                f"DevTools console (top frame selected): {expression}"
+            )
+            if detect:
+                line += f" (typeof {detect} should not be 'undefined')"
+            steps.append(line)
+        ranked = sorted(
+            (e for e in evidence if e.method != "runtime"),
+            key=lambda e: (e.method == "CDN URL", not e.fresh),
+        )
+        if ranked:
+            ev = ranked[0]
+            if ctx.client.scope.is_target(httpx.URL(ev.url)):
+                curl = ctx.curl(ev.url, "-s")
             else:
-                steps.append(f"curl -s '{file}' | head -c 400")
+                curl = f"curl -s '{ev.url}'"
+            if ev.method == "file hash":
+                steps.append(f"{curl} | sha1sum  # expect {ev.detail.removeprefix('SHA-1 ')}")
+            elif ev.method == "CDN URL":
+                steps.append(f"{curl} | head -c 400")
+            else:
+                steps.append(f"{curl} | grep -oF {_quote(ev.fresh or ev.detail)}")
         return steps or [f"Open {source} in a browser and check the library version"]
 
     def _findings(
@@ -306,10 +512,18 @@ class JSGoblin(Goblin):
         outdated: bool,
         latest: str | None,
         source: str,
+        check: Check | None = None,
     ) -> list[Finding]:
         reproduce = self._reproduce(ctx, lib, version, source)
         method = lib.method(version)
         out: list[Finding] = []
+        confirmed = check is None or check.confirmed
+        seen = self._seen(lib, version, check)
+        unconfirmed_why = (
+            "Not raised at {level} because the detection could not be reproduced on a second "
+            "check. Confirm the version with the reproduce steps; if it matches, report at {level}."
+        )
+        confirm_step = "Confirm the version with the reproduce steps before reporting."
         if vulns:
             lines = []
             for vuln in sorted(vulns, key=lambda v: -(v.cvss_score or 0))[:MAX_CVES_SHOWN]:
@@ -335,18 +549,22 @@ class JSGoblin(Goblin):
                 if fixes
                 else None
             )
+            level = vuln_level(vulns)
+            why = (
+                "The detected version is inside the published affected range. Whether "
+                "each issue is exploitable depends on how the library is used. Rated "
+                "from the highest CVSS score or advisory severity listed."
+            )
+            if not confirmed:
+                why += " " + unconfirmed_why.format(level=level.name)
             out.append(
                 self.finding(
                     title=f"{lib.name} {version} has known vulnerabilities",
-                    status=vuln_level(vulns),
+                    status=level if confirmed else Status.MANUAL_CHECK,
                     affected_url=source,
-                    observed=f"Detected by {method}\n" + "\n".join(lines),
+                    observed=f"Detected by {method}\n" + "\n".join(seen + lines),
                     expected=f"{target} or later" if target else None,
-                    why_it_matters=(
-                        "The detected version is inside the published affected range. Whether "
-                        "each issue is exploitable depends on how the library is used. Rated "
-                        "from the highest CVSS score or advisory severity listed."
-                    ),
+                    why_it_matters=why,
                     remediation=(
                         f"Upgrade {lib.name} to {target} or later"
                         + (f" (latest {latest})." if latest else ".")
@@ -354,7 +572,8 @@ class JSGoblin(Goblin):
                         else f"Upgrade {lib.name} to a fixed release."
                     ),
                     reproduce=reproduce,
-                    manual_steps=[
+                    manual_steps=([] if confirmed else [confirm_step])
+                    + [
                         "Check whether the application uses the affected functions before "
                         "reporting each CVE as exploitable."
                     ],
@@ -362,18 +581,29 @@ class JSGoblin(Goblin):
                 )
             )
         elif outdated or (eol and eol.startswith("EOL")):
+            end_of_life = bool(eol and eol.startswith("EOL"))
+            level = Status.LOW if end_of_life else Status.INFO
+            why = (
+                "No known vulnerability matched, but older releases miss fixes and stop "
+                "receiving security updates."
+            )
+            status = level
+            if not confirmed and level != Status.INFO:
+                status = Status.MANUAL_CHECK
+                why += " " + unconfirmed_why.format(level=level.name)
             out.append(
                 self.finding(
                     title=f"{lib.name} {version} is "
-                    + ("end of life" if eol and eol.startswith("EOL") else "outdated"),
-                    status=Status.LOW if eol and eol.startswith("EOL") else Status.INFO,
+                    + ("end of life" if end_of_life else "outdated"),
+                    status=status,
                     affected_url=source,
                     observed=f"Detected {version} by {method}; latest {latest or 'unknown'}"
-                    + (f"; {eol}" if eol else ""),
-                    why_it_matters="No known vulnerability matched, but older releases miss "
-                    "fixes and stop receiving security updates.",
+                    + (f"; {eol}" if eol else "")
+                    + "".join(f"\n{line}" for line in seen),
+                    why_it_matters=why,
                     remediation=f"Plan an upgrade to {latest}." if latest else None,
                     reproduce=reproduce,
+                    manual_steps=[] if status != Status.MANUAL_CHECK else [confirm_step],
                 )
             )
         else:
@@ -382,11 +612,28 @@ class JSGoblin(Goblin):
                     title=f"{lib.name} {version}",
                     status=Status.OK,
                     affected_url=source,
-                    observed=f"Detected by {method}; no known vulnerability matched",
+                    observed=f"Detected by {method}; no known vulnerability matched"
+                    + "".join(f"\n{line}" for line in seen),
                     why_it_matters="Check passed.",
                 )
             )
         return out
+
+    @staticmethod
+    def _seen(lib: Library, version: str, check: Check | None) -> list[str]:
+        """What matched at scan time, then what the second look found."""
+        lines = [
+            f"Matched in {ev.url}: {ev.detail}"
+            for ev in lib.evidence.get(version, [])
+            if ev.method not in ("runtime", "CDN URL")
+        ]
+        if check is None:
+            return lines
+        if not check.confirmed:
+            lines.append("Unconfirmed: the detection could not be reproduced on a second check")
+        lines += [f"Confirmed: {line}" for line in check.good]
+        lines += [f"Not confirmed: {line}" for line in check.notes]
+        return lines
 
     async def _dangling(self, ctx: TargetContext) -> list[Finding]:
         """Third-party script hosts that no longer resolve. DNS only."""

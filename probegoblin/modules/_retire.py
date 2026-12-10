@@ -35,6 +35,16 @@ METHODS = {
 }
 
 
+# Signs that a match has run from one bundled module into the next, so the banner and the
+# version it pairs may belong to different libraries.
+BOUNDARY = re.compile(
+    r"__webpack_require__|/\*{3}/|module\.exports|\bexports\.\w+\s*=|webpackChunk|"
+    r"\bdefine\(|node_modules/"
+)
+SNIPPET_BEFORE = 50
+SNIPPET_AFTER = 30
+
+
 @dataclass
 class StaticHit:
     library: str
@@ -42,6 +52,19 @@ class StaticHit:
     version: str
     method: str
     source: str
+    # What matched, on one line, so `grep -F` finds it in the file: banner text, or a hash.
+    evidence: str = ""
+
+
+def snippet(text: str, start: int, end: int) -> str:
+    """Up to a line's worth of text around start..end, never crossing a line break."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", start)
+    line_end = len(text) if line_end == -1 else line_end
+    end = min(end, line_end)
+    low = max(line_start, start - SNIPPET_BEFORE)
+    high = min(line_end, end + SNIPPET_AFTER)
+    return text[low:high].strip()
 
 
 @dataclass
@@ -107,7 +130,9 @@ def scan_url(url: str) -> list[StaticHit]:
         else:
             continue
         if match and match.groups():
-            hits.append(StaticHit(rule.library, rule.npm, match.group(1), METHODS[rule.kind], url))
+            hits.append(
+                StaticHit(rule.library, rule.npm, match.group(1), METHODS[rule.kind], url, url)
+            )
     return hits
 
 
@@ -117,17 +142,38 @@ def scan_content(url: str, text: str, raw: bytes | None = None) -> list[StaticHi
     for rule in rules()[0]:
         if rule.kind == "filecontent":
             match = rule.regex.search(sample)
-            if match and match.groups():
-                hits.append(
-                    StaticHit(rule.library, rule.npm, match.group(1), METHODS[rule.kind], url)
+            if not match or not match.groups():
+                continue
+            if "[\\s\\S]" in rule.regex.pattern and BOUNDARY.search(match.group(0)):
+                continue
+            hits.append(
+                StaticHit(
+                    rule.library,
+                    rule.npm,
+                    match.group(1),
+                    METHODS[rule.kind],
+                    url,
+                    snippet(sample, match.start(1), match.end(1)),
                 )
+            )
         elif rule.kind == "filecontentreplace":
             match = rule.regex.search(sample)
             if match:
                 version = match.expand(rule.replacement.replace("$", "\\"))
-                hits.append(StaticHit(rule.library, rule.npm, version, METHODS[rule.kind], url))
+                hits.append(
+                    StaticHit(
+                        rule.library,
+                        rule.npm,
+                        version,
+                        METHODS[rule.kind],
+                        url,
+                        snippet(sample, match.start(), match.end()),
+                    )
+                )
     digest = hashlib.sha1(raw if raw is not None else text.encode("utf-8")).hexdigest()
     known = rules()[1].get(digest)
     if known:
-        hits.append(StaticHit(known[0], known[1], known[2], METHODS["hashes"], url))
+        hits.append(
+            StaticHit(known[0], known[1], known[2], METHODS["hashes"], url, f"SHA-1 {digest}")
+        )
     return hits

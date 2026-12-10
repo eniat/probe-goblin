@@ -201,6 +201,9 @@ def scan(
         if browser_note is None:
             frames = browser.MAX_AUTH_PAGES + 1 if any(g.flag == "clickjack" for g in run) else 0
             loads = min(settings.browser_page_limit, browser.MAX_AUTH_PAGES + 1 + frames)
+            if any(g.flag == "javascript" for g in run):
+                # JSGoblin's second look at runtime detections, in a fresh browser.
+                loads += min(settings.browser_page_limit, browser.MAX_AUTH_PAGES + 1)
             browser_note = "up to"
     else:
         browser_note = "no selected module uses the browser"
