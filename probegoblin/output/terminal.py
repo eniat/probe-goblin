@@ -31,7 +31,7 @@ GOBLIN_PALETTE = ["#a8ec6c", "#93e05c", "#7fd24f", "#6cc544", "#5ab83a", "#4aa82
 GOBLIN_SHADES = [
     GOBLIN_PALETTE[row * len(GOBLIN_PALETTE) // len(art.GOBLIN)] for row in range(len(art.GOBLIN))
 ]
-STAFF = "#c8964a"
+STAFF = "#ffa516"  # the same orange as the other goblins' props
 
 STATUS_STYLE = {
     Status.CRITICAL: ("CRITICAL", "bold white on dark_red"),

@@ -8,7 +8,7 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ### Changed
 
-- New goblin mascot beside the title, converted from the owner's artwork to braille, with its staff reaching for the title.
+- New goblin mascot beside the title, converted from the owner's artwork to braille with its shapes filled in, and its staff in bright orange reaching for the title.
 - The banner needs a wider terminal for the title beside the goblin: 147 columns for the title on one line, 109 for "Probe" over "Goblin", 68 for the goblin alone. The tagline moves to the left edge when it would not fit under the title.
 - README screenshots and the sample report redone with the new banner, from a fresh scan of OWASP Juice Shop.
 
