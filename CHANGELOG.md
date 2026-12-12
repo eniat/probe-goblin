@@ -4,6 +4,14 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Changed
+
+- New goblin mascot beside the title, converted from the owner's artwork to braille, with its staff reaching for the title.
+- The banner needs a wider terminal for the title beside the goblin: 147 columns for the title on one line, 109 for "Probe" over "Goblin", 68 for the goblin alone. The tagline moves to the left edge when it would not fit under the title.
+- README screenshots and the sample report redone with the new banner, from a fresh scan of OWASP Juice Shop.
+
 ## [0.1.0] - 2026-12-10
 
 First release.
@@ -35,5 +43,6 @@ First release.
 - GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
 - Releases are built from version tags by the release workflow.
 
-[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/eniat/probe-goblin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/eniat/probe-goblin/releases/tag/v0.1.0

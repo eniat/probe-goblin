@@ -26,10 +26,11 @@ TITLE_SHADES = [
     "#389326",
     "#2c821e",
 ]
-GOBLIN_SHADES = (
-    ["#a8ec6c"] * 3 + ["#93e05c"] * 4 + ["#7fd24f"] * 5 + ["#6cc544"] * 5 + ["#5ab83a"] * 5
-)
-GOBLIN_SHADES += ["#4aa82f"] * (len(art.GOBLIN) - len(GOBLIN_SHADES))
+# Goblin colours from light at the top to darker at the feet, spread over however many rows.
+GOBLIN_PALETTE = ["#a8ec6c", "#93e05c", "#7fd24f", "#6cc544", "#5ab83a", "#4aa82f"]
+GOBLIN_SHADES = [
+    GOBLIN_PALETTE[row * len(GOBLIN_PALETTE) // len(art.GOBLIN)] for row in range(len(art.GOBLIN))
+]
 STAFF = "#c8964a"
 
 STATUS_STYLE = {
@@ -141,7 +142,9 @@ class Renderer:
                     line.append(title[index], style=f"bold {shade}")
                 self.console.print(line, no_wrap=True, crop=True)
             self.console.print()
-            pad = " " * art.GOBLIN_WIDTH if title else ""
+            # Under the title when the tagline fits there, otherwise from the left edge.
+            fits = art.GOBLIN_WIDTH + len(tag) <= width
+            pad = " " * art.GOBLIN_WIDTH if title and fits else ""
             self.console.print(Text.assemble(pad, tag), no_wrap=True, crop=True)
         else:
             self.console.print(tag)

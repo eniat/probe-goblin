@@ -12,7 +12,7 @@ import pytest
 import respx
 from typer.testing import CliRunner
 
-from probegoblin import cli
+from probegoblin import __version__, cli
 from probegoblin.core import preflight, registry
 from probegoblin.core.config import Settings
 from probegoblin.core.engine import Engine
@@ -292,7 +292,7 @@ def test_config_file_matches_defaults():
 
 def test_version():
     result = runner.invoke(cli.app, ["--version"])
-    assert result.output.strip() == "ProbeGoblin 0.1.0"
+    assert result.output.strip() == f"ProbeGoblin {__version__}"
 
 
 def test_doctor_version_parsing():
@@ -322,7 +322,7 @@ def test_sign_off_summarises_all_targets():
 
 @pytest.mark.parametrize(
     ("width", "expect_title", "title_rows"),
-    [(140, True, 8), (100, True, 16), (60, False, 0)],
+    [(150, True, 8), (110, True, 16), (70, False, 0)],
 )
 def test_banner_fits_the_terminal(width, expect_title, title_rows):
     import io
