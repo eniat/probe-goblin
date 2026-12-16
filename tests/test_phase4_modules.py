@@ -31,6 +31,11 @@ def titles(result, *statuses):
     return {f.title for f in result.findings if f.status in statuses}
 
 
+def grouped(result):
+    """The one finding that lists every outdated, end of life or vulnerable library."""
+    return next(f for f in result.findings if f.title == "Outdated JavaScript libraries")
+
+
 # Runtime expressions
 
 
@@ -170,7 +175,7 @@ def test_jsgoblin_runtime_static_and_intel():
     assert table["Lodash"][2] == "runtime"
     assert table["Select2"][1] == "Unknown"
     assert "Unconfirmed" not in table["jQuery"][6]
-    issue = [f for f in result.findings if f.title == "jQuery 1.12.4 has known vulnerabilities"][0]
+    issue = grouped(result)
     assert issue.status == Status.MEDIUM
     assert "CVE-2020-11022" in issue.observed and "fixed in 3.5.0" in issue.observed
     assert "Confirmed: Runtime: jQuery.fn.jquery returned 1.12.4 again" in issue.observed
@@ -227,9 +232,10 @@ def test_runtime_version_changing_on_a_second_visit_is_unconfirmed():
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "Lodash"][0]
     assert "Unconfirmed" in row[6]
-    found = [f for f in result.findings if f.title.startswith("Lodash 4.17.15")][0]
+    found = grouped(result)  # outdated only, so it stays INFO and folds into the group
+    assert "Lodash 4.17.15 is outdated (INFO)" in found.observed
     assert "Not confirmed: Runtime: _.VERSION returned 1.13.6 on a second visit" in found.observed
-    assert "typeof _.runInContext should not be 'undefined'" in found.reproduce[0]
+    assert any("typeof _.runInContext should not be 'undefined'" in r for r in found.reproduce)
 
 
 @respx.mock
@@ -262,9 +268,9 @@ def test_url_only_version_is_unconfirmed():
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0].lower() == "lodash"][0]
     assert row[1] == "3.1.0" and "Unconfirmed" in row[6]
-    found = [f for f in result.findings if f.title.lower().startswith("lodash 3.1.0")][0]
+    found = grouped(result)
+    assert "3.1.0 is outdated (INFO)" in found.observed
     assert "Version is from the URL path only" in found.observed
-    assert found.status in (Status.MANUAL_CHECK, Status.INFO)
 
 
 def test_retire_ignores_a_banner_paired_with_the_next_modules_version():
@@ -300,7 +306,7 @@ def test_lookups_down_use_retirejs_and_never_claim_a_clean_result():
     assert table["jQuery"][5].startswith("7: ") and table["jQuery"][5].endswith(
         "(RetireJS offline)"
     )
-    issue = [f for f in result.findings if f.title == "jQuery 1.8.3 has known vulnerabilities"][0]
+    issue = grouped(result)
     assert issue.status == Status.MEDIUM
     assert "RetireJS (offline)" in issue.observed
     assert "bundled with ProbeGoblin" in issue.why_it_matters
@@ -314,6 +320,33 @@ def test_lookups_down_use_retirejs_and_never_claim_a_clean_result():
     lookups = [f for f in result.findings if f.title == "Vulnerability lookups"]
     assert len(lookups) == 1  # one finding, a line per source
     assert lookups[0].observed.count("\n") >= 2
+
+
+@respx.mock
+def test_outdated_libraries_are_one_finding_at_the_worst_level():
+    intel_routes()
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={
+            "jQuery": {"version": "1.12.4", "expression": "jQuery.fn.jquery"},
+            "Lodash": {"version": "4.17.15", "expression": "_.VERSION"},
+        },
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    result = run(JSGoblin().run(ctx))
+    found = grouped(result)
+    assert found.status == Status.MEDIUM  # jQuery's CVEs; Lodash alone would be INFO
+    blocks = [line for line in found.observed.splitlines() if not line.startswith("  ")]
+    assert blocks == [
+        f"jQuery 1.12.4 has known vulnerabilities (MEDIUM) in {TARGET}",
+        f"Lodash 4.17.15 is outdated (INFO) in {TARGET}",
+    ]
+    assert "CVE-2020-11022" in found.observed
+    assert found.remediation.splitlines()[0].startswith("jQuery: Upgrade jQuery to 3.5.0")
+    assert not [f for f in result.findings if " is outdated" in f.title]
 
 
 @respx.mock

@@ -528,6 +528,22 @@ def test_leaks_from_js():
     assert result.tables and ["/api/v2/orders", f"{TARGET}app.js line 1"] in result.tables[0].rows
 
 
+def test_jwt_in_headers_on_many_endpoints_is_one_finding():
+    def jwt(n):
+        return f"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyJ{n:03d}aaaa.c2lnbmF0dXJlc2lnbmF0dXJl{n:03d}"
+
+    pages = [make_page(TARGET, headers=[("X-Auth-Token", jwt(0))], source="landing")]
+    for n in range(1, 14):
+        pages.append(make_page(f"{TARGET}p{n}", headers=[("X-Auth-Token", jwt(n))]))
+    result = run(LeakGoblin().run(make_ctx(pages)))
+    found = [f for f in result.findings if f.title == "JWT in headers"]
+    assert len(found) == 1 and found[0].status == Status.MANUAL_CHECK
+    lines = found[0].observed.splitlines()
+    assert lines[0] == f"JWT eyJh...({len(jwt(0))} chars) in X-Auth-Token header on {TARGET}"
+    assert len(lines) == 11 and lines[-1] == "and 4 more on other URLs"
+    assert jwt(0) not in found[0].observed
+
+
 def test_leaks_clean_page_has_nothing():
     landing = make_page(
         TARGET, body="<title>Home</title><p>Welcome to the shop</p>", source="landing"

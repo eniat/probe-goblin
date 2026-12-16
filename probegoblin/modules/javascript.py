@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import shlex
 from dataclasses import dataclass, field
 
@@ -16,13 +17,24 @@ from probegoblin.core.browser import BrowserData
 from probegoblin.core.context import TargetContext
 from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.http_client import RequestCapReachedError
-from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
+from probegoblin.core.models import (
+    ORDER,
+    SEVERITIES,
+    Finding,
+    ModuleResult,
+    Status,
+    Table,
+    worst,
+)
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
 from probegoblin.modules import _retire
 
 MAX_CVES_SHOWN = 8
+MAX_SUMMARY = 110  # characters of each advisory's summary, so the grouped finding stays readable
+# Per-library titles folded into the one "Outdated JavaScript libraries" finding.
+OUTDATED_TITLE = re.compile(r" (has known vulnerabilities|is end of life|is outdated)$")
 MAX_DNS_HOSTS = 40
 
 
@@ -170,8 +182,10 @@ class JSGoblin(Goblin):
         await self.verify(ctx, libs)
         intel = await self.intelligence(libs)
         rows: list[list[str]] = []
+        per_library: list[Finding] = []
         for lib in sorted(libs.values(), key=lambda item: item.name.lower()):
-            result.findings.extend(self._assess(ctx, lib, intel, rows))
+            per_library.extend(self._assess(ctx, lib, intel, rows))
+        result.findings.extend(self._grouped(per_library))
         if rows:
             result.tables.append(
                 Table(
@@ -564,7 +578,10 @@ class JSGoblin(Goblin):
                 if vuln.kev:
                     parts.append("CISA KEV")
                 parts.append("/".join(vuln.sources))
-                lines.append("  ".join(parts) + (f"\n    {vuln.summary}" if vuln.summary else ""))
+                summary = " ".join(vuln.summary.split())
+                if len(summary) > MAX_SUMMARY:
+                    summary = summary[: MAX_SUMMARY - 3].rstrip() + "..."
+                lines.append("  ".join(parts) + (f"\n    {summary}" if summary else ""))
             if len(vulns) > MAX_CVES_SHOWN:
                 lines.append(f"and {len(vulns) - MAX_CVES_SHOWN} more")
             fixes = [v.fixed for v in vulns if v.fixed]
@@ -658,6 +675,52 @@ class JSGoblin(Goblin):
                 )
             )
         return out
+
+    def _grouped(self, findings: list[Finding]) -> list[Finding]:
+        """Every outdated, end of life or vulnerable library in one finding, as a report raises
+        it: each library with its version, latest release and CVEs, at the worst level."""
+
+        # Unconfirmed libraries stay as their own MANUAL CHECK findings, to be confirmed first.
+        def folds(f: Finding) -> bool:
+            return bool(OUTDATED_TITLE.search(f.title)) and f.status in SEVERITIES
+
+        problems = [f for f in findings if folds(f)]
+        if not problems:
+            return findings
+        rest = [f for f in findings if not folds(f)]
+        problems.sort(key=lambda f: ORDER.index(f.status))
+        status = worst([f.status for f in problems])
+        blocks = []
+        for f in problems:
+            label = f.status.name
+            body = "\n".join(f"  {line}" for line in (f.observed or "").splitlines())
+            blocks.append(f"{f.title} ({label}) in {f.affected_url}\n{body}")
+        why = (
+            "Each library below is older than its latest release. Those with CVEs are inside a "
+            "published affected range; whether each issue is exploitable depends on how the "
+            "library is used. Raised at the worst level among them, from the highest CVSS score "
+            "or advisory severity listed."
+        )
+        if any("RetireJS data bundled" in f.why_it_matters for f in problems):
+            why += (
+                " Some CVEs come from the RetireJS data bundled with ProbeGoblin, as no online "
+                "source could be reached, and may miss newer advisories."
+            )
+        grouped = self.finding(
+            title="Outdated JavaScript libraries",
+            status=status,
+            affected_url=problems[0].affected_url,
+            observed="\n".join(blocks),
+            why_it_matters=why,
+            remediation="\n".join(
+                f"{f.title.split(' ')[0]}: {f.remediation}" for f in problems if f.remediation
+            )
+            or None,
+            reproduce=list(dict.fromkeys(c for f in problems for c in f.reproduce)),
+            manual_steps=list(dict.fromkeys(m for f in problems for m in f.manual_steps)),
+            references=list(dict.fromkeys(r for f in problems for r in f.references))[:5],
+        )
+        return [grouped, *rest]
 
     @staticmethod
     def _seen(lib: Library, version: str, check: Check | None) -> list[str]:

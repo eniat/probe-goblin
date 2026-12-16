@@ -1,4 +1,4 @@
 """ProbeGoblin: poking around where it matters."""
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 TAGLINE = "Poking around where it matters"

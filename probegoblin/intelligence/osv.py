@@ -30,7 +30,10 @@ class Vuln:
 
     @property
     def label(self) -> str:
-        return self.cves[0] if self.cves else self.id
+        if self.cves:
+            return self.cves[0]
+        # RetireJS advisories without a CVE have only an internal id.
+        return "Advisory without CVE" if self.id.startswith("retirejs:") else self.id
 
     @property
     def keys(self) -> set[str]:

@@ -9,11 +9,12 @@ from dataclasses import dataclass
 import httpx
 
 from probegoblin.core.context import TargetContext
-from probegoblin.core.models import Finding, ModuleResult, Status, Table
+from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
-from probegoblin.core.secrets import find_secrets, grep_for, mask
+from probegoblin.core.secrets import SecretHit, find_secrets, grep_for, mask
 
 MAX_ENDPOINTS = 60
+MAX_SECRETS_SHOWN = 10  # values listed in one secret finding before 'and N more'
 ENDPOINT = re.compile(
     r"""["'`](/(?:api|v\d+|graphql|rest|internal|admin|auth|oauth2?|user|users|account|"""
     r"""accounts|private|backend|service|services|rpc|ajax)(?:/[\w\-.{}:$%]*)*/?)(?:\?[^"'`\s]*)?["'`]""",
@@ -183,45 +184,58 @@ class LeakGoblin(Goblin):
         return result
 
     def _secrets(self, ctx: TargetContext, items: list[Source]) -> list[Finding]:
-        out: list[Finding] = []
+        """One finding per kind of secret and place (JWT in headers, AWS key in JavaScript),
+        listing every value and URL, so a token that changes on each response is one finding,
+        not one per endpoint."""
+        groups: dict[tuple[str, str], list[tuple[Source, SecretHit, str]]] = {}
         seen: set[str] = set()
         for source in items:
+            lines = source.text.splitlines()
             for hit in find_secrets(source.text):
                 if hit.value in seen:
                     continue
                 seen.add(hit.value)
-                live = hit.status in LIVE
-                why = "A live credential in content any visitor can download." if live else hit.note
-                reproduce = [ctx.curl(source.url, "-s") + f" | grep -oP '{grep_for(hit.kind)}'"]
-                if source.kind == "headers":
-                    reproduce = [
-                        ctx.curl(source.url, "-sI") + f" | grep -oP '{grep_for(hit.kind)}'"
-                    ]
-                out.append(
-                    self.finding(
-                        title=f"{hit.kind} in {source.kind}",
-                        status=hit.status,
-                        affected_url=source.url,
-                        observed=f"{hit.kind} {mask(hit.value)} at line {hit.line}",
-                        why_it_matters=why or "Possible credential in client content.",
-                        remediation=(
-                            "Remove it from client content and rotate it."
-                            if live
-                            else "Confirm whether the value is a real credential."
-                        ),
-                        reproduce=reproduce,
-                        manual_steps=(
-                            [
-                                "Confirm the value in Burp. Do not use the credential unless the "
-                                "engagement allows it.",
-                            ]
-                            if live
-                            else [
-                                "Check what the value is and whether it grants access to anything.",
-                            ]
-                        ),
-                    )
+                where = f"line {hit.line}"
+                if source.kind == "headers" and 0 < hit.line <= len(lines):
+                    where = f"{lines[hit.line - 1].split(':', 1)[0].strip()} header"
+                groups.setdefault((hit.kind, source.kind), []).append((source, hit, where))
+        out: list[Finding] = []
+        for (kind, place), hits in groups.items():
+            first, hit, _ = hits[0]
+            status = worst([h.status for _, h, _ in hits])
+            live = status in LIVE
+            why = "A live credential in content any visitor can download." if live else hit.note
+            flag = "-sI" if place == "headers" else "-s"
+            lines = [f"{kind} {mask(h.value)} in {where} on {src.url}" for src, h, where in hits]
+            if len(lines) > MAX_SECRETS_SHOWN:
+                lines = lines[:MAX_SECRETS_SHOWN] + [
+                    f"and {len(lines) - MAX_SECRETS_SHOWN} more on other URLs"
+                ]
+            out.append(
+                self.finding(
+                    title=f"{kind} in {place}",
+                    status=status,
+                    affected_url=first.url,
+                    observed="\n".join(lines),
+                    why_it_matters=why or "Possible credential in client content.",
+                    remediation=(
+                        "Remove it from client content and rotate it."
+                        if live
+                        else "Confirm whether the value is a real credential."
+                    ),
+                    reproduce=[ctx.curl(first.url, flag) + f" | grep -oP '{grep_for(kind)}'"],
+                    manual_steps=(
+                        [
+                            "Confirm the value in Burp. Do not use the credential unless the "
+                            "engagement allows it.",
+                        ]
+                        if live
+                        else [
+                            "Check what the value is and whether it grants access to anything.",
+                        ]
+                    ),
                 )
+            )
         return out
 
     def _endpoints(self, ctx: TargetContext, items: list[Source]) -> list[list[str]]:

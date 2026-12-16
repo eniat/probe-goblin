@@ -4,6 +4,17 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
+### Changed
+
+- Outdated, end of life and vulnerable JavaScript libraries are one finding, `Outdated JavaScript libraries`, at the worst level among them, listing each library with its version, latest release and CVEs, and the upgrade for each. Unconfirmed libraries stay separate MANUAL CHECK findings.
+- Advisory summaries in library findings are shortened, and advisories without a CVE are labelled as such.
+
+### Fixed
+
+- A secret that differs on every response, such as a JWT in a response header, was raised once per endpoint. Each kind of secret in each place is now one finding (for example `JWT in headers`) listing every masked value with its header or line and URL, up to 10, then a count.
+
 ## [0.1.1] - 2026-12-12
 
 ### Changed
@@ -43,6 +54,7 @@ First release.
 - GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
 - Releases are built from version tags by the release workflow.
 
-[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/eniat/probe-goblin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/eniat/probe-goblin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/eniat/probe-goblin/releases/tag/v0.1.0

@@ -129,6 +129,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - Same-host and third-party JavaScript, HTML and headers already collected: AWS keys, Google API keys, Stripe keys, Slack and GitHub tokens, private keys, JWTs, generic secret assignments, cloud storage buckets, internal hosts and private IPs, email addresses, and API endpoints for testing.
 - Keys that can be public by design (Google browser keys, Stripe publishable keys) are manual checks.
+- One finding per kind of secret and place, for example `JWT in headers`: every value found (masked to its first 4 characters) is listed with the header or line and the URL, up to 10, then a count. A token that changes on every response is one finding, not one per endpoint.
 - Requests: none.
 - Limits:
     - Pattern matching; generic matches can be false positives.
@@ -145,6 +146,7 @@ Requests are extra Python requests beyond the shared page store.
 - When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
 - Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
 - A filename alone never gives a version: the library shows `Unknown`.
+- `Outdated JavaScript libraries`: every confirmed library that is outdated, end of life or has known vulnerabilities is one finding, as a report raises it, at the worst level among them. Each library is a block with its version, latest release, where it was found, how it was detected and confirmed, and its CVEs with affected range and fixed version. Fix lists the upgrade for each library. Unconfirmed libraries stay as their own MANUAL CHECK findings until confirmed.
 - A version taken from a URL path (for example `/static/3.1.0/lodash.min.js`) gives way to the file's own banner when they disagree.
 - A banner paired with a version from the next bundled module (a webpack module boundary between them) is ignored.
 - Second look: every detected version is checked again the way its reproduce step does it, before it is reported.
