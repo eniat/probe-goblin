@@ -43,6 +43,8 @@ class Finding(BaseModel):
     reproduce: list[str] = Field(default_factory=list)
     manual_steps: list[str] = Field(default_factory=list)
     references: list[str] = Field(default_factory=list)
+    # A table to paste into a report, as Markdown (the HTML report shows it with a copy button).
+    markdown: str | None = None
 
 
 class Table(BaseModel):

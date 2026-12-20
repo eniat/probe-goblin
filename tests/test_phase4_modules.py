@@ -10,13 +10,15 @@ import respx
 
 from probegoblin.core import browser, jsruntime
 from probegoblin.core.browser import BrowserData, BrowserPage, FrameResult, Script, to_set_cookie
+from probegoblin.core.config import Settings
 from probegoblin.core.context import Technology
-from probegoblin.core.models import Status
+from probegoblin.core.models import Status, TargetResult
 from probegoblin.core.update import OWN_FILES, Updater
 from probegoblin.modules import _retire
 from probegoblin.modules.clickjack import ClickjackGoblin
 from probegoblin.modules.javascript import JSGoblin
 from probegoblin.modules.technology import TechnologyGoblin
+from probegoblin.output import export
 from tests.conftest import FIXTURES, RELOADED, TARGET, fast_settings, make_ctx, make_page, run
 
 INTEL = FIXTURES / "intel"
@@ -178,13 +180,18 @@ def test_jsgoblin_runtime_static_and_intel():
     issue = grouped(result)
     assert issue.status == Status.MEDIUM
     assert "CVE-2020-11022" in issue.observed and "fixed in 3.5.0" in issue.observed
-    assert "Confirmed: Runtime: jQuery.fn.jquery returned 1.12.4 again" in issue.observed
-    assert "Confirmed: Version banner found again" in issue.observed
-    assert issue.reproduce[0].startswith(f"Open {TARGET} in a private window")
-    assert issue.reproduce[1].startswith(
+    # A report entry: no detection or confirmation detail, which the libraries table keeps.
+    assert "Confirmed" not in issue.observed and "Detected by" not in issue.observed
+    assert issue.observed.splitlines()[0] == (
+        "jQuery 1.12.4 in /static/jquery-1.12.4.min.js (latest 4.1.0, fixed in 3.5.0, end of life)"
+    )
+    # One reproduce step per library: the file grep when there is a file.
+    assert issue.reproduce[0].startswith(
         f"curl -s '{TARGET}static/jquery-1.12.4.min.js' | grep -oF"
     )
-    assert "EPSS 0.992" in issue.observed
+    cves = next(t for t in result.tables if t.title == "JavaScript library CVEs")
+    row = next(r for r in cves.rows if r[2] == "CVE-2020-11022")
+    assert row[:2] == ["jQuery", "1.12.4"] and row[7] == "0.992"
     unknown = [f for f in result.findings if f.title == "Select2: version unknown"][0]
     assert "CVE check not possible: version unknown" in unknown.why_it_matters
 
@@ -233,8 +240,9 @@ def test_runtime_version_changing_on_a_second_visit_is_unconfirmed():
     row = [r for r in result.tables[0].rows if r[0] == "Lodash"][0]
     assert "Unconfirmed" in row[6]
     found = grouped(result)  # outdated only, so it stays INFO and folds into the group
-    assert "Lodash 4.17.15 is outdated (INFO)" in found.observed
-    assert "Not confirmed: Runtime: _.VERSION returned 1.13.6 on a second visit" in found.observed
+    assert "Lodash 4.17.15 in / (latest 4.17.21, no known CVEs, version unconfirmed)" in (
+        found.observed
+    )
     assert any("typeof _.runInContext should not be 'undefined'" in r for r in found.reproduce)
 
 
@@ -269,8 +277,8 @@ def test_url_only_version_is_unconfirmed():
     row = [r for r in result.tables[0].rows if r[0].lower() == "lodash"][0]
     assert row[1] == "3.1.0" and "Unconfirmed" in row[6]
     found = grouped(result)
-    assert "3.1.0 is outdated (INFO)" in found.observed
-    assert "Version is from the URL path only" in found.observed
+    assert "Lodash 3.1.0 in /static/3.1.0/lodash.min.js (" in found.observed
+    assert "version unconfirmed" in found.observed
 
 
 def test_retire_ignores_a_banner_paired_with_the_next_modules_version():
@@ -308,7 +316,9 @@ def test_lookups_down_use_retirejs_and_never_claim_a_clean_result():
     )
     issue = grouped(result)
     assert issue.status == Status.MEDIUM
-    assert "RetireJS (offline)" in issue.observed
+    cves = next(t for t in result.tables if t.title == "JavaScript library CVEs")
+    assert all(r[-1] == "RetireJS (offline)" for r in cves.rows)
+    assert "and 4 more (see the JavaScript library CVEs table)" in issue.observed
     assert "bundled with ProbeGoblin" in issue.why_it_matters
     assert all("retirejs:" not in ref for ref in issue.references)
     # No source knows Alpine.js: never "0" or "no known vulnerability matched".
@@ -341,12 +351,28 @@ def test_outdated_libraries_are_one_finding_at_the_worst_level():
     assert found.status == Status.MEDIUM  # jQuery's CVEs; Lodash alone would be INFO
     blocks = [line for line in found.observed.splitlines() if not line.startswith("  ")]
     assert blocks == [
-        f"jQuery 1.12.4 has known vulnerabilities (MEDIUM) in {TARGET}",
-        f"Lodash 4.17.15 is outdated (INFO) in {TARGET}",
+        "jQuery 1.12.4 in / (latest 4.1.0, fixed in 3.5.0, end of life)",
+        "Lodash 4.17.15 in / (latest 4.17.21, no known CVEs)",
     ]
     assert "CVE-2020-11022" in found.observed
-    assert found.remediation.splitlines()[0].startswith("jQuery: Upgrade jQuery to 3.5.0")
+    assert found.remediation.splitlines() == [
+        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0)",
+        "Lodash: plan an upgrade to 4.17.21",
+    ]
     assert not [f for f in result.findings if " is outdated" in f.title]
+    # The same libraries as a Markdown table, for pasting into a report.
+    md = found.markdown.splitlines()
+    assert md[0] == (
+        "| Library | Version | Latest | Fixed in | Advisory | Level | CVSS | Affected |"
+    )
+    assert md[2].startswith("| jQuery | 1.12.4 | 4.1.0 | 3.5.0 | CVE-2020-11022 | MEDIUM |")
+    assert md[-1] == "| Lodash | 4.17.15 | 4.17.21 | - | No known CVEs | - | - | - |"
+    page = export.to_html(
+        [TargetResult(target=TARGET, host="app.example.com", modules=[result])],
+        Settings(),
+        lambda v: v or "",
+    )
+    assert "<dt>Markdown</dt>" in page and "Copy as Markdown" in page
 
 
 @respx.mock
@@ -700,3 +726,18 @@ def test_browser_stage_needs_chromium_message(monkeypatch):
 def test_context_technology_type():
     assert Technology(name="x", version="1").label == "x 1"
     assert Script("u", "b", "p").url == "u"
+
+
+def test_markdown_table_escapes_pipes_and_blanks_repeated_groups():
+    from probegoblin.output import markdown
+
+    out = markdown.table(["A", "B"], [["x", "1|2"], ["x", ""], ["y", "z"]], grouped=True)
+    assert out.splitlines() == [
+        "| A | B |",
+        "| --- | --- |",
+        "| x | 1\\|2 |",
+        "|   | - |",
+        "| y | z |",
+    ]
+    two = markdown.table(["Lib", "Ver", "CVE"], [["a", "1", "x"], ["a", "1", "y"]], grouped=2)
+    assert two.splitlines()[-1] == "|   |   | y |"

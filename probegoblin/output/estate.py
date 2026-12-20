@@ -116,6 +116,7 @@ FIELDS = (
     ("Reproduce", "reproduce"),
     ("Manual", "manual_steps"),
     ("Ref", "references"),
+    ("Markdown", "markdown"),
 )
 
 

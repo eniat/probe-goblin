@@ -30,9 +30,12 @@ from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
 from probegoblin.modules import _retire
+from probegoblin.output import markdown
 
 MAX_CVES_SHOWN = 8
 MAX_SUMMARY = 110  # characters of each advisory's summary, so the grouped finding stays readable
+CVES_PER_LIBRARY = 3  # advisories shown per library in the grouped finding; the table has all
+SHORT_SUMMARY = 60  # characters of an advisory's summary on its one line in the grouped finding
 # Per-library titles folded into the one "Outdated JavaScript libraries" finding.
 OUTDATED_TITLE = re.compile(r" (has known vulnerabilities|is end of life|is outdated)$")
 MAX_DNS_HOSTS = 40
@@ -55,6 +58,24 @@ class Evidence:
     detail: str  # matched text, hash or URL; for runtime the expression
     page: str = ""  # page to load again: runtime page, or the page that loaded a script
     fresh: str = ""  # matched text from the second fetch, used in the reproduce command
+
+
+@dataclass
+class Problem:
+    """A library version that is outdated, end of life or vulnerable, for the grouped finding
+    and the CVE table."""
+
+    name: str
+    version: str
+    source: str
+    latest: str | None
+    eol: str | None
+    vulns: list
+    fix: str | None
+    cves_from: str | None
+    confirmed: bool
+    status: Status
+    reproduce: list[str]
 
 
 @dataclass
@@ -183,9 +204,11 @@ class JSGoblin(Goblin):
         intel = await self.intelligence(libs)
         rows: list[list[str]] = []
         per_library: list[Finding] = []
+        problems: list[Problem] = []
         for lib in sorted(libs.values(), key=lambda item: item.name.lower()):
-            per_library.extend(self._assess(ctx, lib, intel, rows))
-        result.findings.extend(self._grouped(per_library))
+            per_library.extend(self._assess(ctx, lib, intel, rows, problems))
+        result.findings.extend(self._grouped(ctx, per_library, problems))
+        cve_rows = self._cve_rows(problems)
         if rows:
             result.tables.append(
                 Table(
@@ -201,6 +224,28 @@ class JSGoblin(Goblin):
                         "Source",
                     ],
                     rows=rows,
+                )
+            )
+        if cve_rows:
+            result.tables.append(
+                Table(
+                    title="JavaScript library CVEs",
+                    columns=[
+                        "Library",
+                        "Version",
+                        "Advisory",
+                        "Level",
+                        "CVSS",
+                        "Affected",
+                        "Fixed in",
+                        "EPSS",
+                        "KEV",
+                        "Source",
+                    ],
+                    rows=cve_rows,
+                    grouped=True,
+                    caption="Every advisory matched for the libraries in Outdated JavaScript "
+                    "libraries. Unconfirmed versions are marked; confirm them before reporting.",
                 )
             )
         if intel.notes:  # one finding, a line per source
@@ -415,7 +460,12 @@ class JSGoblin(Goblin):
             return await lookup.libraries(client, packages, eol, sorted(set(names)))
 
     def _assess(
-        self, ctx: TargetContext, lib: Library, intel: lookup.IntelReport, rows: list[list[str]]
+        self,
+        ctx: TargetContext,
+        lib: Library,
+        intel: lookup.IntelReport,
+        rows: list[list[str]],
+        problems: list[Problem] | None = None,
     ) -> list[Finding]:
         out: list[Finding] = []
         info = intel.info_by_name.get(lib.npm) if lib.npm else None
@@ -493,7 +543,17 @@ class JSGoblin(Goblin):
             )
             out.extend(
                 self._findings(
-                    ctx, lib, version, vulns, eol, outdated, latest, source, check, cves_from
+                    ctx,
+                    lib,
+                    version,
+                    vulns,
+                    eol,
+                    outdated,
+                    latest,
+                    source,
+                    check,
+                    cves_from,
+                    problems,
                 )
             )
         return out
@@ -543,6 +603,7 @@ class JSGoblin(Goblin):
         source: str,
         check: Check | None = None,
         cves_from: str | None = "online",
+        problems: list[Problem] | None = None,
     ) -> list[Finding]:
         reproduce = self._reproduce(ctx, lib, version, source)
         method = lib.method(version)
@@ -587,6 +648,22 @@ class JSGoblin(Goblin):
             fixes = [v.fixed for v in vulns if v.fixed]
             target = max(fixes, key=versions.sort_key) if fixes else None
             level = vuln_level(vulns)
+            if problems is not None:
+                problems.append(
+                    Problem(
+                        lib.name,
+                        version,
+                        source,
+                        latest,
+                        eol,
+                        list(vulns),
+                        target,
+                        cves_from,
+                        confirmed,
+                        level if confirmed else Status.MANUAL_CHECK,
+                        reproduce,
+                    )
+                )
             why = (
                 "The detected version is inside the published affected range. Whether "
                 "each issue is exploitable depends on how the library is used. Rated "
@@ -634,6 +711,22 @@ class JSGoblin(Goblin):
             if not confirmed and level != Status.INFO:
                 status = Status.MANUAL_CHECK
                 why += " " + unconfirmed_why.format(level=level.name)
+            if problems is not None:
+                problems.append(
+                    Problem(
+                        lib.name,
+                        version,
+                        source,
+                        latest,
+                        eol,
+                        [],
+                        None,
+                        cves_from,
+                        confirmed,
+                        status,
+                        reproduce,
+                    )
+                )
             out.append(
                 self.finding(
                     title=f"{lib.name} {version} is "
@@ -676,51 +769,157 @@ class JSGoblin(Goblin):
             )
         return out
 
-    def _grouped(self, findings: list[Finding]) -> list[Finding]:
-        """Every outdated, end of life or vulnerable library in one finding, as a report raises
-        it: each library with its version, latest release and CVEs, at the worst level."""
-
-        # Unconfirmed libraries stay as their own MANUAL CHECK findings, to be confirmed first.
-        def folds(f: Finding) -> bool:
-            return bool(OUTDATED_TITLE.search(f.title)) and f.status in SEVERITIES
-
-        problems = [f for f in findings if folds(f)]
-        if not problems:
+    def _grouped(
+        self, ctx: TargetContext, findings: list[Finding], problems: list[Problem]
+    ) -> list[Finding]:
+        """Every confirmed outdated, end of life or vulnerable library in one finding, written
+        as a report entry: a line per library and its top advisories, the fix for each, and one
+        reproduce step each. Unconfirmed ones stay their own MANUAL CHECK findings."""
+        grouped = [p for p in problems if p.status in SEVERITIES]
+        if not grouped:
             return findings
-        rest = [f for f in findings if not folds(f)]
-        problems.sort(key=lambda f: ORDER.index(f.status))
-        status = worst([f.status for f in problems])
-        blocks = []
-        for f in problems:
-            label = f.status.name
-            body = "\n".join(f"  {line}" for line in (f.observed or "").splitlines())
-            blocks.append(f"{f.title} ({label}) in {f.affected_url}\n{body}")
+        rest = [
+            f for f in findings if not (OUTDATED_TITLE.search(f.title) and f.status in SEVERITIES)
+        ]
+        grouped.sort(key=lambda p: (ORDER.index(p.status), p.name.lower()))
+        lines: list[str] = []
+        fixes: list[str] = []
+        reproduce: list[str] = []
+        for p in grouped:
+            facts = []
+            if p.latest:
+                facts.append(f"latest {p.latest}")
+            if p.fix:
+                facts.append(f"fixed in {p.fix}")
+            if p.eol and p.eol.startswith("EOL"):
+                facts.append("end of life")
+            if not p.vulns:
+                facts.append("CVEs not checked" if p.cves_from is None else "no known CVEs")
+            if not p.confirmed:
+                facts.append("version unconfirmed")
+            lines.append(
+                f"{p.name} {p.version} in {self._short(ctx, p.source)}"
+                + (f" ({', '.join(facts)})" if facts else "")
+            )
+            ranked = sorted(p.vulns, key=_advisory_order)
+            width = max((len(v.label) for v in ranked[:CVES_PER_LIBRARY]), default=0)
+            for vuln in ranked[:CVES_PER_LIBRARY]:
+                level = vuln_level([vuln]).name
+                score = f" {vuln.cvss_score:g}" if vuln.cvss_score is not None else ""
+                lines.append(
+                    f"  {vuln.label.ljust(width)}  {(level + score).ljust(11)} "
+                    f"{_short_summary(vuln.summary)}"
+                )
+            if len(ranked) > CVES_PER_LIBRARY:
+                lines.append(
+                    f"  and {len(ranked) - CVES_PER_LIBRARY} more "
+                    "(see the JavaScript library CVEs table)"
+                )
+            if p.fix:
+                fixes.append(
+                    f"{p.name}: upgrade to {p.fix} or later"
+                    + (f" (latest {p.latest})" if p.latest else "")
+                )
+            elif p.latest:
+                fixes.append(f"{p.name}: plan an upgrade to {p.latest}")
+            else:
+                fixes.append(f"{p.name}: move to a supported release")
+            files = [c for c in p.reproduce if c.startswith("curl")]
+            reproduce.append((files or p.reproduce)[0])
         why = (
-            "Each library below is older than its latest release. Those with CVEs are inside a "
+            "Each library is older than its latest release. Those with advisories are inside a "
             "published affected range; whether each issue is exploitable depends on how the "
             "library is used. Raised at the worst level among them, from the highest CVSS score "
-            "or advisory severity listed."
+            "or advisory severity."
         )
-        if any("RetireJS data bundled" in f.why_it_matters for f in problems):
+        if any(p.cves_from == "offline" for p in grouped):
             why += (
-                " Some CVEs come from the RetireJS data bundled with ProbeGoblin, as no online "
-                "source could be reached, and may miss newer advisories."
+                " Some advisories come from the RetireJS data bundled with ProbeGoblin, as no "
+                "online source could be reached, and may miss newer ones."
             )
-        grouped = self.finding(
+        references = [
+            f"https://osv.dev/vulnerability/{v.id}"
+            for p in grouped
+            for v in sorted(p.vulns, key=lambda v: -(v.cvss_score or 0))
+            if not v.id.startswith("retirejs:")
+        ]
+        report_rows = []
+        for p in grouped:
+            ranked = sorted(p.vulns, key=_advisory_order)
+            for vuln in ranked or [None]:
+                report_rows.append(
+                    [
+                        p.name,
+                        p.version,
+                        p.latest or "-",
+                        p.fix or "-",
+                        vuln.label if vuln else "No known CVEs",
+                        vuln_level([vuln]).name if vuln else "-",
+                        f"{vuln.cvss_score:g}" if vuln and vuln.cvss_score is not None else "-",
+                        (vuln.affected or "-") if vuln else "-",
+                    ]
+                )
+        finding = self.finding(
             title="Outdated JavaScript libraries",
-            status=status,
-            affected_url=problems[0].affected_url,
-            observed="\n".join(blocks),
+            status=worst([p.status for p in grouped]),
+            affected_url=grouped[0].source,
+            observed="\n".join(lines),
             why_it_matters=why,
-            remediation="\n".join(
-                f"{f.title.split(' ')[0]}: {f.remediation}" for f in problems if f.remediation
-            )
-            or None,
-            reproduce=list(dict.fromkeys(c for f in problems for c in f.reproduce)),
-            manual_steps=list(dict.fromkeys(m for f in problems for m in f.manual_steps)),
-            references=list(dict.fromkeys(r for f in problems for r in f.references))[:5],
+            remediation="\n".join(fixes),
+            reproduce=list(dict.fromkeys(reproduce)),
+            manual_steps=[
+                "Check whether the application uses the affected functions before reporting "
+                "each advisory as exploitable."
+            ],
+            references=list(dict.fromkeys(references))[:5],
+            markdown=markdown.table(
+                [
+                    "Library",
+                    "Version",
+                    "Latest",
+                    "Fixed in",
+                    "Advisory",
+                    "Level",
+                    "CVSS",
+                    "Affected",
+                ],
+                report_rows,
+                grouped=4,
+            ),
         )
-        return [grouped, *rest]
+        return [finding, *rest]
+
+    @staticmethod
+    def _short(ctx: TargetContext, url: str) -> str:
+        """The path for the target's own files, the full URL for anything else."""
+        try:
+            parsed = httpx.URL(url)
+        except (httpx.InvalidURL, ValueError):
+            return url
+        if ctx.client.scope.is_target(parsed):
+            return parsed.raw_path.decode("ascii", "replace") or "/"
+        return url
+
+    @staticmethod
+    def _cve_rows(problems: list[Problem]) -> list[list[str]]:
+        rows = []
+        for p in sorted(problems, key=lambda p: (p.name.lower(), p.version)):
+            for v in sorted(p.vulns, key=_advisory_order):
+                rows.append(
+                    [
+                        p.name,
+                        p.version + ("" if p.confirmed else " (unconfirmed)"),
+                        v.label,
+                        vuln_level([v]).name,
+                        f"{v.cvss_score:g}" if v.cvss_score is not None else "-",
+                        v.affected or "-",
+                        v.fixed or "-",
+                        f"{v.epss:.3f}" if v.epss is not None else "-",
+                        "yes" if v.kev else "-",
+                        "/".join(v.sources),
+                    ]
+                )
+        return rows
 
     @staticmethod
     def _seen(lib: Library, version: str, check: Check | None) -> list[str]:
@@ -893,3 +1092,17 @@ class JSGoblin(Goblin):
                 reproduce=[ctx.curl(first_page, "-s") + " | grep -oE '<script[^>]+src=[^>]+>'"],
             )
         ]
+
+
+def _short_summary(summary: str) -> str:
+    """An advisory summary cut to one short line at a word boundary."""
+    text = " ".join((summary or "").split())
+    if len(text) <= SHORT_SUMMARY:
+        return text
+    cut = text[: SHORT_SUMMARY - 3].rsplit(" ", 1)[0].rstrip(",.;:")
+    return cut + "..."
+
+
+def _advisory_order(vuln) -> tuple:
+    """Worst level first, then the highest CVSS score, then by name."""
+    return (ORDER.index(vuln_level([vuln])), -(vuln.cvss_score or 0), vuln.label)

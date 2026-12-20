@@ -15,7 +15,7 @@ from rich.terminal_theme import TerminalTheme
 from probegoblin import __version__
 from probegoblin.core.config import Settings
 from probegoblin.core.models import ORDER, Finding, ModuleResult, Status, Table, TargetResult
-from probegoblin.output import estate
+from probegoblin.output import estate, markdown
 from probegoblin.output.estate import Group, Shared
 from probegoblin.output.terminal import STATUS_STYLE
 
@@ -185,8 +185,15 @@ def _table(table: Table, mask: Mask) -> str:
         rows.append(f"<tr{cls}>{''.join(cells)}</tr>")
     head = "".join(f"<th>{html.escape(c)}</th>" for c in table.columns)
     caption = f'<p class="caption">{_e(table.caption, mask)}</p>' if table.caption else ""
+    as_markdown = markdown.table(table.columns, table.rows, grouped=table.grouped)
+    copy = (
+        f'<pre class="md hidden">{_e(as_markdown, mask)}</pre>'
+        '<button type="button" class="copy md-copy" title="Copy this table as Markdown">'
+        "Copy as Markdown</button>"
+    )
     return (
-        f'<div class="table"><h4>{html.escape(table.title)}</h4>'
+        f'<div class="table"><div class="table-head"><h4>{html.escape(table.title)}</h4>'
+        f"{copy}</div>"
         f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
         f"{caption}</div>"
     )
@@ -203,7 +210,7 @@ def _rows(finding: Finding, attrs, mask: Mask) -> list[tuple[str, str]]:
     if "why_it_matters" in attrs:
         rows.append(("Why", f'<div class="why">{_e(finding.why_it_matters, mask)}</div>'))
     if "remediation" in attrs and finding.remediation:
-        rows.append(("Fix", _e(finding.remediation, mask)))
+        rows.append(("Fix", f'<div class="why">{_e(finding.remediation, mask)}</div>'))
     if "reproduce" in attrs and finding.reproduce:
         commands = "".join(
             f'<div class="cmd"><pre>{_e(cmd, mask)}</pre>'
@@ -211,6 +218,14 @@ def _rows(finding: Finding, attrs, mask: Mask) -> list[tuple[str, str]]:
             for cmd in finding.reproduce
         )
         rows.append(("Reproduce", commands))
+    if "markdown" in attrs and finding.markdown:
+        rows.append(
+            (
+                "Markdown",
+                f'<div class="cmd"><pre class="md">{_e(finding.markdown, mask)}</pre>'
+                '<button type="button" class="copy" title="Copy">Copy</button></div>',
+            )
+        )
     if "manual_steps" in attrs and finding.manual_steps:
         steps = "".join(f"<li>{_e(step, mask)}</li>" for step in finding.manual_steps)
         rows.append(("Manual steps", f"<ol>{steps}</ol>"))
@@ -519,6 +534,9 @@ pre {{ margin: 0; white-space: pre-wrap; word-break: break-word;
   border: 1px solid #222b24; border-radius: 6px; padding: 6px 8px; margin-bottom: 4px; }}
 .cmd pre {{ flex: 1; color: #5fd7d7; }}
 .copy {{ font-size: 11px; padding: 2px 8px; }}
+.table-head {{ display: flex; align-items: center; gap: 12px; }}
+.md-copy {{ font-weight: 400; }}
+pre.md {{ color: #d6dbd4; }}
 ol, ul {{ margin: 0; padding-left: 20px; }}
 a {{ color: #7fb6ff; }}
 .na {{ color: #8a958c; }}
@@ -624,8 +642,9 @@ SCRIPT = """
     return Promise.resolve();
   };
   all('button.copy').forEach((b) => b.addEventListener('click', () => {
+    const label = b.textContent;
     copy(b.previousElementSibling.textContent).then(() => {
-      b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1200);
+      b.textContent = 'Copied'; setTimeout(() => (b.textContent = label), 1200);
     });
   }));
   apply();

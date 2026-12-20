@@ -4,6 +4,16 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-20
+
+### Changed
+
+- `Outdated JavaScript libraries` reads as a report entry: a line per library with its version, file, latest release and fixed version, and its top 3 advisories on one line each, worst first. Detection and confirmation detail is no longer repeated there; it stays in the JavaScript libraries table. Fix gives one upgrade line and Reproduce one command per library.
+- New `JavaScript library CVEs` table with every advisory for those libraries: level, CVSS, affected range, fixed version, EPSS, CISA KEV and source.
+- Advisories without a CVE show as `No CVE (RetireJS)`.
+- HTML report: `Outdated JavaScript libraries` has a Markdown row under Reproduce with its libraries and advisories as a table ready to paste into a report, and every table has a Copy as Markdown button. The JSON carries the same table in the finding's `markdown` field.
+- HTML report: multi-line Fix text keeps its line breaks.
+
 ## [0.1.2] - 2026-12-16
 
 ### Changed
@@ -54,7 +64,8 @@ First release.
 - GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
 - Releases are built from version tags by the release workflow.
 
-[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/eniat/probe-goblin/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/eniat/probe-goblin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/eniat/probe-goblin/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/eniat/probe-goblin/releases/tag/v0.1.0

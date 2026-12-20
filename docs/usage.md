@@ -97,6 +97,7 @@ probegoblin scan -f targets.txt --save results.txt --json results.json --html re
     - Pick a target or module from the lists, or type in the search box to filter by title, URL or finding ID.
     - Click a finding to open it. Expand all and Collapse all work on what is shown.
     - Copy next to each reproduce command copies it to the clipboard.
+    - Every table has a Copy as Markdown button, and findings that list several items (such as Outdated JavaScript libraries) have a Markdown row with a ready-made report table.
     - With several targets it opens on **By finding** (overview grid, each finding once with its targets, shared infrastructure). **By target** switches to one section per target. The level, target, module and search filters work in both.
 - `--json`: for scripts and other tools. Top level: `tool`, `version`, `schema`, `generated`, `targets`. Each target has its summary, `counts` per level and `modules`, each with `findings` and `tables`. Each finding has `finding_id`, `title`, `status`, `affected_url`, `observed`, `why_it_matters`, `remediation`, `reproduce`, `manual_steps` and `references`.
 - Cookie and header values given with `--cookie` and `--header` are shown as `<masked>` in all three.
