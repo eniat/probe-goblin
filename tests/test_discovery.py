@@ -168,7 +168,9 @@ def test_request_cap_stops_discovery_cleanly():
     respx.route(host="app.example.com").respond(404)
     store = discover(fast_settings(max_requests=5))
     assert store.limit_reason == "request cap reached"
-    assert len(respx.calls) == 5
+    # never past the cap; a request counted against it can be cancelled before it is sent
+    # when another one hits the cap at the same moment
+    assert 1 <= len(respx.calls) <= 5
 
 
 @respx.mock

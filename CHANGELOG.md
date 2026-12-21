@@ -4,7 +4,7 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
-## [0.1.3] - 2026-12-20
+## [0.1.3] - 2026-12-21
 
 ### Changed
 
@@ -12,7 +12,24 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 - New `JavaScript library CVEs` table with every advisory for those libraries: level, CVSS, affected range, fixed version, EPSS, CISA KEV and source.
 - Advisories without a CVE show as `No CVE (RetireJS)`.
 - HTML report: `Outdated JavaScript libraries` has a Markdown row under Reproduce with a table ready to paste into a report: Library, Installed version, Latest version (Unsupported when the installed line is end of life) and CVEs, one row per library. Every table has a Copy as Markdown button. The JSON carries the same table in the finding's `markdown` field.
+- A library loaded in more than one version (for example a private jQuery compiled into a bundle next to the page's global jQuery) says where each copy lives: the finding marks the global copy and names it on the others, and the Markdown table has one row per library listing each version with its location, with latest and CVEs per version.
 - HTML report: multi-line Fix text keeps its line breaks.
+
+### Added
+
+- Runtime detection for Parsley.js, iScroll, Quasar, Vuetify and Lazy.js, each checked in Chromium against the real npm package (176 libraries, 131 verified).
+- Every JavaScript library's latest version comes from the source that publishes it, read live at each scan: npm for most, GitHub for projects whose npm package is not their own (MooTools, Prototype, easyXDM, SWFObject, WOW, DWR), npm's renamed package where a project moved (Ext JS, CKEditor 4), and a checked release for SheetJS, which left npm. The JavaScript libraries table shows each latest with its date and source.
+- Deprecated and replaced packages (popper.js, Fancybox 3, raven-js, Materialize, Twemoji, Plyr, iScroll and others npm marks deprecated) count as outdated even at their last release, and say what replaced them.
+
+### Fixed
+
+- JavaScript libraries Wappalyzer's fingerprints could version but JSGoblin's own rules could not (imagesLoaded, Typed.js and about 200 others, often versioned from a `?ver=` script URL or a JS property) were never looked up or reported. JSGoblin now takes those versions when it has none of its own for the library, maps the name to its npm package, and assesses them like the rest. The table shows the method as `Wappalyzer (script URL)` or `Wappalyzer (JS <property>)`. Libraries in other Wappalyzer categories (video players, editors, maps) count too when they map to an npm package.
+- A version from a script URL or filename is confirmed when the file itself holds it, and dropped when the file is read again and does not (WordPress themes often put their own version in `?ver=`). The library then shows its version as Unknown, with the URL's version as a hint.
+- Libraries Wappalyzer versioned that have no known npm package are listed in one `Library versions not looked up` (NOT ASSESSED) finding instead of disappearing.
+- The runtime check read Underscore.js's `_.VERSION` as Lodash's on any page with Underscore loaded (WordPress ships it), so Underscore was reported as an old Lodash with Lodash's CVEs. A version read from the same global as an entry's `detect` property now counts only when that property is there.
+- npm documents over 15 MB (Next.js, Firebase, hls.js, Handsontable) were rejected, so those libraries had no latest version. npm's record of the latest release is used instead.
+- An npm `latest` tag that points at a pre-release (pickadate 5.0.0-alpha.3) made every stable release look outdated. The highest stable release is used instead.
+- TechnologyGoblin no longer sends UI frameworks such as Bootstrap to the NVD lookup for server-side versions; JSGoblin looks those up.
 
 ## [0.1.2] - 2026-12-16
 

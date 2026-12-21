@@ -165,7 +165,9 @@ class TechnologyGoblin(Goblin):
         versioned = [
             t
             for t in ctx.tech
-            if t.cpe and t.version and not any("JavaScript" in c for c in t.categories)
+            if t.cpe
+            and t.version
+            and not any(w in c for c in t.categories for w in fingerprints.LIBRARY_CATEGORIES)
         ][
             :MAX_NVD_LOOKUPS
         ]  # JS libraries are looked up by JSGoblin

@@ -233,3 +233,105 @@ def test_osv_answering_marks_versions_checked_online(client):
     report = run(lookup.libraries(client, [("jquery", "1.8.3")], {}, []))
     lib = report.libraries[("jquery", "1.8.3")]
     assert lib.checked == "online" and lib.vulns == []
+
+
+# Latest versions: where each comes from
+
+
+def npm_doc(latest, releases, deprecated=""):
+    return {
+        "dist-tags": {"latest": latest},
+        "versions": {r: ({"deprecated": deprecated} if r == latest else {}) for r in releases},
+        "time": {r: "2020-01-02T00:00:00Z" for r in releases},
+    }
+
+
+@respx.mock
+def test_npm_prerelease_tagged_latest_gives_the_highest_stable(client):
+    respx.get("https://registry.npmjs.org/pickadate").respond(
+        json=npm_doc("5.0.0-alpha.3", ["3.6.3", "3.6.4", "5.0.0-alpha.3"])
+    )
+    info = run(npm_registry.info(client, "pickadate", "3.6.3"))
+    assert info.latest == "3.6.4" and info.source == "npm"
+
+
+@respx.mock
+def test_npm_deprecation_is_kept(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://registry.npmjs.org/popper.js").respond(
+        json=npm_doc("1.16.1", ["1.16.0", "1.16.1"], deprecated="use @popperjs/core")
+    )
+    respx.get("https://registry.npmjs.org/@popperjs/core").respond(
+        json=npm_doc("2.11.8", ["2.11.8"])
+    )
+    info = run(latest.info(client, "popper.js", "1.16.1"))
+    assert info.latest == "1.16.1" and info.deprecated == "use @popperjs/core"
+    assert (info.successor, info.successor_latest) == ("@popperjs/core", "2.11.8")
+
+
+@respx.mock
+def test_github_release_is_latest_for_a_project_not_on_npm(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/prototypejs/prototype/releases/latest").respond(
+        json={"tag_name": "v1.7.3", "published_at": "2015-09-22T00:00:00Z", "prerelease": False}
+    )
+    info = run(latest.info(client, "prototypejs", "1.6.0"))
+    assert (info.latest, info.latest_date) == ("1.7.3", "2015-09-22")
+    assert info.source == "GitHub prototypejs/prototype"
+
+
+@respx.mock
+def test_github_tags_when_there_is_no_release(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/mootools/mootools-core/releases/latest").respond(404)
+    respx.get(url__startswith="https://api.github.com/repos/mootools/mootools-core/tags").respond(
+        json=[{"name": "1.6.0"}, {"name": "1.5.2"}, {"name": "2.0.0-rc1"}, {"name": "nightly"}]
+    )
+    info = run(latest.info(client, "mootools", "1.4.5"))
+    assert info.latest == "1.6.0" and info.latest_date is None
+
+
+@respx.mock
+def test_a_moved_repository_gives_unknown_never_a_guess(client):
+    from probegoblin.intelligence import latest
+
+    respx.get(url__startswith="https://api.github.com/repos/").respond(404)
+    info = run(latest.info(client, "mootools", "1.4.5"))
+    assert info.latest is None and info.source == "GitHub mootools/mootools-core"
+
+
+def test_fixed_release_is_shown_as_or_later(client):
+    from probegoblin.intelligence import latest
+
+    info = run(latest.info(client, "xlsx", "0.18.5"))
+    assert info.latest == "0.20.3" and info.at_least
+    assert info.source.startswith("https://cdn.sheetjs.com/, checked ")
+
+
+def test_latest_sources_entries_are_well_formed():
+    from probegoblin.intelligence import latest
+
+    kinds = {"npm", "github", "at_least", "successor", "none"}
+    for package, entry in latest.sources().items():
+        assert len(kinds & set(entry)) == 1, package
+        assert set(entry) <= kinds | {"note", "url", "checked"}, package
+        if "github" in entry:
+            assert entry["github"].count("/") == 1, package
+        if "at_least" in entry:
+            assert entry.get("url") and entry.get("checked"), package
+
+
+@respx.mock
+def test_npm_package_too_large_falls_back_to_its_latest_release(client, monkeypatch):
+    from probegoblin.intelligence import cache
+
+    monkeypatch.setattr(cache, "MAX_BYTES", 100)
+    respx.get("https://registry.npmjs.org/next").respond(
+        json=npm_doc("16.5.3", ["16.5.3"] * 1) | {"padding": "x" * 500}
+    )
+    respx.get("https://registry.npmjs.org/next/latest").respond(json={"version": "16.5.3"})
+    info = run(npm_registry.info(client, "next", "15.0.0"))
+    assert info.latest == "16.5.3" and info.latest_date is None

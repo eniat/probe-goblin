@@ -1,0 +1,83 @@
+"""A library's latest release from the source that publishes it: the npm registry for most,
+GitHub for projects whose npm package is not their own, as listed in latest_sources.toml."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from functools import lru_cache
+
+from probegoblin.core import datafiles
+from probegoblin.intelligence import npm_registry, versions
+from probegoblin.intelligence.cache import IntelClient
+from probegoblin.intelligence.npm_registry import PackageInfo
+
+GITHUB = "https://api.github.com/repos"
+# A release tag: v1.2.3, 1.2.3 or 3.0.2-RELEASE; not 2.0.0-rc1 or 1.0-beta
+TAG = re.compile(r"^v?(\d+(?:\.\d+)+)(?:[-_.]?(?:release|final|ga))?$", re.I)
+
+
+@lru_cache(maxsize=1)
+def sources() -> dict[str, dict]:
+    return tomllib.loads(datafiles.read_text("latest_sources.toml"))
+
+
+async def info(client: IntelClient, package: str, version: str | None) -> PackageInfo | None:
+    source = sources().get(package)
+    if source is None:
+        return await npm_registry.info(client, package, version)
+    note = source.get("note", "")
+    if source.get("none"):
+        return PackageInfo(None, None, None, source="none", note=note)
+    if source.get("at_least"):
+        checked = f", checked {source['checked']}" if source.get("checked") else ""
+        return PackageInfo(
+            source["at_least"],
+            None,
+            None,
+            source=f"{source['url']}{checked}",
+            at_least=True,
+            note=note,
+        )
+    if source.get("github"):
+        found = await github(client, source["github"])
+        if found is None:  # the repository moved or has no release: unknown, never a guess
+            return PackageInfo(None, None, None, source=f"GitHub {source['github']}", note=note)
+        latest, date = found
+        return PackageInfo(latest, date, None, source=f"GitHub {source['github']}", note=note)
+    if source.get("npm"):
+        found_npm = await npm_registry.info(client, source["npm"], version)
+        if found_npm is not None:
+            found_npm.source = f"npm {source['npm']}"
+            found_npm.note = note
+        return found_npm
+    base = await npm_registry.info(client, package, version)
+    if base is not None and source.get("successor"):
+        after = await npm_registry.info(client, source["successor"], None)
+        base.successor = source["successor"]
+        base.successor_latest = after.latest if after else None
+        base.note = note
+    return base
+
+
+async def github(client: IntelClient, repo: str) -> tuple[str, str | None] | None:
+    """(version, date) of the newest release, else of the highest version tag."""
+    headers = {"Accept": "application/vnd.github+json"}
+    if os.environ.get("GITHUB_TOKEN"):  # optional: a higher rate limit
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    release = await client.json(
+        "GitHub releases", f"{GITHUB}/{repo}/releases/latest", headers=headers, not_found=None
+    )
+    if isinstance(release, dict) and not release.get("prerelease"):
+        found = TAG.match(str(release.get("tag_name") or ""))
+        if found:
+            return found.group(1), (release.get("published_at") or "")[:10] or None
+    tags = await client.json(
+        "GitHub releases", f"{GITHUB}/{repo}/tags", headers=headers, params={"per_page": "100"}
+    )
+    names = [TAG.match(str(t.get("name") or "")) for t in tags or [] if isinstance(t, dict)]
+    found_versions = [m.group(1) for m in names if m]
+    if not found_versions:
+        return None
+    return max(found_versions, key=versions.sort_key), None

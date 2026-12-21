@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 
-from probegoblin.intelligence import endoflife, epss_kev, npm_registry, osv, snyk
+from probegoblin.intelligence import endoflife, epss_kev, latest, osv, snyk
 from probegoblin.intelligence.cache import IntelClient, SourceError
 from probegoblin.intelligence.npm_registry import PackageInfo
 from probegoblin.intelligence.osv import Vuln
@@ -117,7 +117,7 @@ async def libraries(
 
     infos = await asyncio.gather(
         *(
-            _safe(npm_registry.info(client, name, _version_of(packages, name)), notes, "npm")
+            _safe(latest.info(client, name, _version_of(packages, name)), notes, "Latest versions")
             for name in latest_for
         )
     )

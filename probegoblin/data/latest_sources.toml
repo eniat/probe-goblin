@@ -1,0 +1,83 @@
+# Where JSGoblin gets a library's latest release when the npm registry's latest tag is not the
+# project's own. Every other library uses npm: its latest tag, or the highest stable release
+# when that tag points at a pre-release. npm and GitHub are read live at each scan, so new
+# releases show without a change here. Keyed by the npm name ProbeGoblin uses for the library.
+#
+#   npm        read this npm package instead (the project was renamed)
+#   github     owner/repo: its newest release, else its highest version tag
+#   at_least   a release known to exist, for projects that publish on neither; shown as
+#              "X or later" with url and checked (when it was last confirmed)
+#   successor  npm package that replaced this one; its latest is shown as the upgrade
+#   none       no public release list: latest stays unknown
+#   note       one line on why, shown with the latest version
+
+# Not the official project on npm, or not on npm at all
+
+["mootools"]
+github = "mootools/mootools-core"
+note = "the mootools npm package is an unofficial Node port"
+
+["prototypejs"]
+github = "prototypejs/prototype"
+note = "Prototype is not published on npm"
+
+["easyxdm"]
+github = "oyvindkinsey/easyXDM"
+note = "the easyxdm npm package is a fork"
+
+["swfobject"]
+github = "swfobject/swfobject"
+note = "the swfobject npm package is unofficial"
+
+["wowjs"]
+github = "matthieua/WOW"
+note = "the wowjs npm package is a fork"
+
+["dwr"]
+github = "directwebremoting/dwr"
+note = "the dwr npm package is unrelated to Direct Web Remoting"
+
+["ExtJS"]
+npm = "@sencha/ext"
+note = "Ext JS is published as @sencha/ext"
+
+["ckeditor"]
+npm = "ckeditor4"
+note = "CKEditor 4 moved to the ckeditor4 package"
+
+["xlsx"]
+at_least = "0.20.3"
+url = "https://cdn.sheetjs.com/"
+checked = "2026-12-21"
+note = "SheetJS stopped publishing to npm at 0.18.5 and releases from its own CDN"
+
+["pendo"]
+none = true
+note = "the Pendo agent is served by Pendo; the pendo npm package is unrelated"
+
+["sessvars"]
+none = true
+note = "sessvars has no published releases"
+
+# Replaced by another package
+
+["popper.js"]
+successor = "@popperjs/core"
+
+["raven-js"]
+successor = "@sentry/browser"
+
+["@fancyapps/fancybox"]
+successor = "@fancyapps/ui"
+note = "Fancybox 4 and later are published as @fancyapps/ui"
+
+["materialize-css"]
+successor = "@materializecss/materialize"
+note = "Materialize is maintained as @materializecss/materialize"
+
+["twemoji"]
+successor = "@twemoji/api"
+note = "Twemoji is maintained as @twemoji/api since Twitter stopped"
+
+["plyr"]
+successor = "video.js"

@@ -30,6 +30,8 @@ OWN_FILES = [
     "favicons.toml",
     "csp_bypass.txt",
     "cdn_ranges.toml",
+    "wappalyzer_npm.toml",
+    "latest_sources.toml",
 ]
 
 

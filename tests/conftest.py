@@ -124,7 +124,7 @@ def no_second_browser(monkeypatch):
 
     RELOADED.clear()
 
-    async def fake(ctx, urls):
+    async def fake(ctx, urls, chains=None):
         return RELOADED[0] if RELOADED else None
 
     monkeypatch.setattr(javascript, "reload_pages", fake)

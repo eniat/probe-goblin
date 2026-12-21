@@ -381,6 +381,69 @@ def test_outdated_libraries_are_one_finding_at_the_worst_level():
 
 
 @respx.mock
+def test_two_copies_of_one_library_are_one_row_saying_where_each_lives():
+    intel_routes()
+    respx.post("https://api.osv.dev/v1/querybatch").respond(
+        json={"results": [{"vulns": [{"id": "GHSA-gxr4-xjj5-5px2"}]}] * 2}
+    )
+    bundle = "/*! jQuery v3.3.1 | (c) JS Foundation */ var app = 1;"
+    app = make_page(
+        f"{TARGET}js/app.js",
+        headers=[("Content-Type", "application/javascript")],
+        body=bundle,
+        source="js",
+    )
+    respx.get(f"{TARGET}js/app.js").respond(
+        200, text=bundle, headers={"Content-Type": "application/javascript"}
+    )
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={"jQuery": {"version": "3.7.1", "expression": "jQuery.fn.jquery"}},
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), app])
+    ctx.store.js = [app]
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    result = run(JSGoblin().run(ctx))
+    found = grouped(result)
+    heads = [line for line in found.observed.splitlines() if not line.startswith("  ")]
+    assert "jQuery 3.3.1 in /js/app.js (" in heads[0] and "global copy is 3.7.1" in heads[0]
+    assert "jQuery 3.7.1 in / (" in heads[1] and "global copy" in heads[1]
+    row = found.markdown.splitlines()[2]
+    assert row.startswith("| jQuery | 3.3.1 (/js/app.js), 3.7.1 (global) | 4.1.0 | ")
+    assert "3.3.1: CVE-2020-11022" in row and "3.7.1: None known" in row
+    assert len(found.markdown.splitlines()) == 3  # one row for the library
+
+
+@respx.mock
+def test_outdated_bundled_copy_names_the_current_global_one():
+    intel_routes()
+    bundle = "/*! jQuery v3.3.1 | (c) JS Foundation */ var app = 1;"
+    app = make_page(
+        f"{TARGET}js/app.js",
+        headers=[("Content-Type", "application/javascript")],
+        body=bundle,
+        source="js",
+    )
+    respx.get(f"{TARGET}js/app.js").respond(
+        200, text=bundle, headers={"Content-Type": "application/javascript"}
+    )
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={"jQuery": {"version": "4.1.0", "expression": "jQuery.fn.jquery"}},
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), app])
+    ctx.store.js = [app]
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    found = grouped(run(JSGoblin().run(ctx)))
+    assert "also loaded: 4.1.0 (global, current)" in found.observed
+    assert "| jQuery | 3.3.1 (/js/app.js), 4.1.0 (global, current) | 4.1.0 |" in found.markdown
+
+
+@respx.mock
 def test_filename_alone_never_gives_a_version():
     intel_routes()
     plain = make_page(
@@ -389,12 +452,15 @@ def test_filename_alone_never_gives_a_version():
         body="var x = 1;",
         source="js",
     )
+    respx.get(f"{TARGET}js/jquery-1.12.4.min.js").respond(200, text="var x = 1;")
     ctx = make_ctx([make_page(TARGET, source="landing"), plain])
     ctx.store.js = [plain]
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "jQuery"][0]
-    assert row[1] == "Unknown" and "filename suggests 1.12.4" in row[2]
-    assert not titles(result, Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW)
+    assert row[1] == "Unknown" and "suggests 1.12.4, which the file does not hold" in row[2]
+    assert not titles(
+        result, Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.MANUAL_CHECK
+    )
 
 
 def test_jsgoblin_without_browser_reports_runtime_not_assessed():
@@ -632,6 +698,11 @@ PAGES = {
         "<html><title>Account</title><body><p>Mine</p></body></html>",
         [("X-Frame-Options", "DENY")],
     ),
+    "/underscore": (
+        "<html><head><title>Underscore</title><script>"
+        "window._ = {VERSION: '1.9.1', each: function () {}};</script></head><body></body></html>",
+        [],
+    ),
     "/reset-password": (
         "<html><head><title>Reset password</title><style>body{display:none}</style>"
         "<script>if (self === top) { document.documentElement.className = 'ok'; }"
@@ -705,6 +776,14 @@ def test_browser_stage_live(site):
 
 
 @needs_browser
+def test_underscore_is_never_read_as_lodash(site):
+    stage = browser.BrowserStage(f"{site}/", fast_settings(), frame_test=False)
+    runtime = run(stage.run([f"{site}/underscore"])).pages[0].runtime
+    assert runtime["Underscore.js"]["version"] == "1.9.1"
+    assert "Lodash" not in runtime  # _.VERSION is Lodash's only when _.runInContext is there
+
+
+@needs_browser
 def test_browser_never_leaves_the_target(site):
     Handler.seen_headers.clear()
     settings = fast_settings()
@@ -746,3 +825,144 @@ def test_markdown_table_escapes_pipes_and_blanks_repeated_groups():
     ]
     two = markdown.table(["Lib", "Ver", "CVE"], [["a", "1", "x"], ["a", "1", "y"]], grouped=2)
     assert two.splitlines()[-1] == "|   |   | y |"
+
+
+# Libraries JSGoblin has no rule for, versioned by Wappalyzer's fingerprints
+
+
+def no_advisories(latest="5.0.0"):
+    respx.post("https://api.osv.dev/v1/querybatch").respond(json={"results": [{}]})
+    respx.get(url__startswith="https://registry.npmjs.org/").respond(
+        json={"dist-tags": {"latest": latest}, "time": {latest: "2022-02-21T00:00:00Z"}}
+    )
+    respx.get(url__startswith="https://endoflife.date/").respond(404)
+    respx.get(url__startswith="https://api.first.org/").respond(json=load("epss.json"))
+    respx.get(url__startswith="https://www.cisa.gov/").respond(json=load("kev.json"))
+
+
+def script_ctx(url, body):
+    page = make_page(
+        url, headers=[("Content-Type", "application/javascript")], body=body, source="js"
+    )
+    respx.get(url).respond(200, text=body)
+    ctx = make_ctx([make_page(TARGET, source="landing"), page])
+    ctx.store.js = [page]
+    return ctx
+
+
+@respx.mock
+def test_wappalyzer_url_version_is_assessed_when_the_file_holds_it():
+    no_advisories()
+    ctx = script_ctx(
+        f"{TARGET}js/imagesloaded.min.js?ver=4.1.4",
+        "/*! imagesLoaded PACKAGED v4.1.4 */\n!function(){var a=1}();",
+    )
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "imagesLoaded"][0]
+    assert row[1] == "4.1.4" and row[2] == "Wappalyzer (script URL)"
+    finding = grouped(result)
+    assert "imagesLoaded 4.1.4 in /js/imagesloaded.min.js?ver=4.1.4 (latest 5.0.0" in (
+        finding.observed
+    )
+    assert "version unconfirmed" not in finding.observed
+    assert any(r.endswith("| grep -oF 'imagesLoaded PACKAGED v4.1.4'") for r in finding.reproduce)
+    assert "| imagesLoaded | 4.1.4 | 5.0.0 | None known |" in finding.markdown
+
+
+@respx.mock
+def test_wappalyzer_url_version_the_file_contradicts_is_dropped():
+    no_advisories()
+    # WordPress themes often put their own version in ?ver=
+    ctx = script_ctx(
+        f"{TARGET}js/imagesloaded.min.js?ver=6.4.2",
+        "/*! imagesLoaded PACKAGED v4.1.4 */\n!function(){var a=1}();",
+    )
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "imagesLoaded"][0]
+    assert row[1] == "Unknown" and "suggests 6.4.2, which the file does not hold" in row[2]
+    assert "imagesLoaded: version unknown" in titles(result, Status.OBSERVATION)
+    assert "Outdated JavaScript libraries" not in titles(
+        result, Status.INFO, Status.LOW, Status.MEDIUM, Status.HIGH, Status.CRITICAL
+    )
+
+
+@respx.mock
+def test_wappalyzer_version_without_an_npm_package_is_listed_not_assessed():
+    no_advisories()
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    page = BrowserPage(
+        url=TARGET, final_url=TARGET, js_properties={"CanvasJS.Chart.version": "v1.8.0"}
+    )
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "CanvasJS"][0]
+    assert row[1:3] == ["1.8.0", "Wappalyzer (JS CanvasJS.Chart.version)"]
+    assert row[6] == "Not looked up (no npm package)"
+    na = [f for f in result.findings if f.title == "Library versions not looked up"][0]
+    assert na.status == Status.NOT_ASSESSED and na.observed.endswith(": CanvasJS 1.8.0")
+
+
+@respx.mock
+def test_wappalyzer_never_overrides_a_version_jsgoblin_found():
+    intel_routes()
+    ctx = script_ctx(f"{TARGET}js/jquery.min.js?ver=9.9.9", "var x = 1;")
+    ctx.browser = browser_data()
+    RELOADED.append(browser_data())
+    result = run(JSGoblin().run(ctx))
+    versions_seen = [r[1] for r in result.tables[0].rows if r[0] == "jQuery"]
+    assert versions_seen == ["1.12.4"]
+
+
+def test_wappalyzer_names_map_to_npm_packages():
+    from probegoblin.modules.javascript import wappalyzer_package
+
+    assert wappalyzer_package("Popper", "1.16.1") == ("popper.js", "Popper")
+    assert wappalyzer_package("Popper", "2.11.8") == ("@popperjs/core", "Popper")
+    assert wappalyzer_package("D3", "7.8.5") == ("d3", "D3.js")  # alias to js_runtime
+    assert wappalyzer_package("GSAP", "3.10.4") == ("gsap", "GSAP")  # js_runtime name
+    assert wappalyzer_package("Typed.js", "2.0.11") == ("typed.js", "Typed.js")
+    assert wappalyzer_package("CanvasJS", "1.8.0") == (None, "CanvasJS")
+
+
+def test_version_text_needs_the_whole_version():
+    from probegoblin.modules.javascript import version_text
+
+    assert version_text("x /*! imagesLoaded v4.1.4 */", "4.1.4") == "x /*! imagesLoaded v4.1.4"
+    assert version_text('a,version:"4.1.4",b', "4.1.4") == 'a,version:"4.1.4'
+    assert version_text("v4.1.40 and 14.1.4 and 4.1.4.2", "4.1.4") is None
+    assert version_text("version 2", "2") is None  # too common without a dot
+
+
+@respx.mock
+def test_replaced_package_says_what_replaced_it():
+    respx.post("https://api.osv.dev/v1/querybatch").respond(json={"results": [{}]})
+    respx.get("https://registry.npmjs.org/@fancyapps/fancybox").respond(
+        json={
+            "dist-tags": {"latest": "3.5.7"},
+            "versions": {"3.5.7": {}},
+            "time": {"3.5.7": "2019-03-11T00:00:00Z"},
+        }
+    )
+    respx.get("https://registry.npmjs.org/@fancyapps/ui").respond(
+        json={"dist-tags": {"latest": "6.1.15"}, "versions": {"6.1.15": {}}, "time": {}}
+    )
+    respx.get(url__startswith="https://endoflife.date/").respond(404)
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={"Fancybox": {"version": "3.5.7", "expression": "jQuery.fancybox.version"}},
+    )
+    ctx.browser = BrowserData(pages=[page])
+    RELOADED.append(BrowserData(pages=[page]))
+    result = run(JSGoblin().run(ctx))
+    row = [r for r in result.tables[0].rows if r[0] == "Fancybox"][0]
+    assert row[3].startswith("3.5.7 (2019-03-11, npm); replaced by @fancyapps/ui 6.1.15")
+    assert "Replaced by @fancyapps/ui" in row[6]
+    finding = grouped(result)
+    assert "Fancybox 3.5.7 in / (latest 3.5.7, replaced by @fancyapps/ui 6.1.15" in (
+        finding.observed
+    )
+    assert "Fancybox: move to @fancyapps/ui (latest 6.1.15)" in finding.remediation
+    assert "| Fancybox | 3.5.7 | Replaced by @fancyapps/ui 6.1.15 |" in finding.markdown

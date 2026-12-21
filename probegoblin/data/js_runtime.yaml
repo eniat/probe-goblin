@@ -2,7 +2,8 @@
 #   name      display name
 #   npm       npm package, used for latest-version and CVE lookups
 #   version   expressions tried in order; property reads only (validated at load)
-#   detect    optional: library counts as present when this is defined (version may be unknown)
+#   detect    optional: library counts as present when this is defined (version may be unknown);
+#             a version read from the same global counts only when this is defined
 #   unless    optional: skip the entry when any of these is defined (tells look-alikes apart)
 #   template  optional: turns the raw value into the npm version, e.g. "0.{}.0" for three.js
 #   eol       optional endoflife.date product
@@ -20,6 +21,7 @@ libraries:
 - {name: Bootstrap Select, npm: bootstrap-select, version: [jQuery.fn.selectpicker.Constructor.VERSION], test: dist/js/bootstrap-select.min.js, test_version: 1.13.18, requires: ['jQuery@3.7.1', Bootstrap 3], verified: '1.13.18'}
 - {name: Bootstrap 3, npm: bootstrap, eol: bootstrap, version: [jQuery.fn.tooltip.Constructor.VERSION], test: dist/js/bootstrap.min.js, test_version: 3.4.1, requires: ['jQuery@3.7.1'], verify_only: true, verified: '3.4.1'}
 - {name: DataTables, npm: datatables.net, version: [jQuery.fn.dataTable.version, $.fn.dataTable.version, DataTable.version], test: js/dataTables.min.js, requires: [jQuery], verified: '3.1.6'}
+- {name: Parsley.js, npm: parsleyjs, version: [Parsley.version], test: dist/parsley.min.js, requires: [jQuery], verified: '2.9.2'}
 - {name: Select2, npm: select2, detect: jQuery.fn.select2, version: [], test: dist/js/select2.min.js, requires: [jQuery], verified: '4.2.0'}
 - {name: Foundation, npm: foundation-sites, version: [Foundation.version], test: dist/js/foundation.min.js, requires: [jQuery], verified: '6.9.0'}
 - {name: UIkit, npm: uikit, version: [UIkit.version], test: dist/js/uikit.min.js, verified: '3.25.31'}
@@ -35,6 +37,8 @@ libraries:
 - {name: Vue.js, npm: vue, eol: vue, version: [Vue.version, "document.querySelector('[data-v-app]')?.__vue_app__?.version"], test: dist/vue.global.prod.js, verified: '3.5.46'}
 - {name: Vue Router, npm: vue-router, version: [VueRouter.version], test: dist/vue-router.min.js, test_version: 3.6.5, verified: '3.6.5'}
 - {name: Vuex, npm: vuex, version: [Vuex.version], test: dist/vuex.min.js, test_version: 3.6.2, verified: '3.6.2'}
+- {name: Vuetify, npm: vuetify, version: [Vuetify.version], test: dist/vuetify.min.js, requires: [Vue.js], verified: '4.4.1'}
+- {name: Quasar, npm: quasar, version: [Quasar.version], test: dist/quasar.umd.prod.js, requires: [Vue.js], verified: '2.36.0'}
 - {name: Next.js, npm: next, eol: nextjs, detect: __NEXT_DATA__, version: [next.version], verified: false}
 - {name: Nuxt.js, npm: nuxt, eol: nuxt, detect: __NUXT__, version: [], verified: false}
 - {name: Ember.js, npm: ember-source, version: [Ember.VERSION], verified: false}
@@ -49,6 +53,8 @@ libraries:
 - {name: Lit, npm: lit-html, version: ["litHtmlVersions[0]"], verified: false}
 - {name: Lodash, npm: lodash, version: [_.VERSION], detect: _.runInContext, test: lodash.min.js, verified: '4.18.1'}
 - {name: Underscore.js, npm: underscore, version: [_.VERSION], unless: [_.runInContext], test: underscore-umd-min.js, verified: '1.13.8'}
+- {name: Lazy.js, npm: lazy.js, version: [Lazy.VERSION], test: lazy.min.js, verified: '0.5.1'}
+- {name: iScroll, npm: iscroll, version: [IScroll.prototype.version], test: build/iscroll.js, verified: '5.2.0'}
 - {name: Moment.js, npm: moment, version: [moment.version], test: min/moment.min.js, verified: '2.31.0'}
 - {name: Moment Timezone, npm: moment-timezone, version: [moment.tz.version], test: builds/moment-timezone-with-data.min.js, requires: [Moment.js], verified: '0.6.6'}
 - {name: Luxon, npm: luxon, version: [luxon.VERSION], test: build/global/luxon.min.js, verified: '3.7.2'}

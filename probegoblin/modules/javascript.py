@@ -8,6 +8,7 @@ import ipaddress
 import re
 import shlex
 from dataclasses import dataclass, field
+from urllib.parse import urljoin
 
 import httpx
 
@@ -29,7 +30,10 @@ from probegoblin.core.models import (
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
+from probegoblin.intelligence.npm_registry import PackageInfo
+from probegoblin.modules import _fingerprints as fingerprints
 from probegoblin.modules import _retire
+from probegoblin.modules._fingerprints import wappalyzer_package
 from probegoblin.output import markdown
 
 MAX_CVES_SHOWN = 8
@@ -39,6 +43,12 @@ SHORT_SUMMARY = 60  # characters of an advisory's summary on its one line in the
 # Per-library titles folded into the one "Outdated JavaScript libraries" finding.
 OUTDATED_TITLE = re.compile(r" (has known vulnerabilities|is end of life|is outdated)$")
 MAX_DNS_HOSTS = 40
+# Versions read from a script's URL or by Wappalyzer, used only when JSGoblin's own rules found
+# none for the library. A URL version is confirmed when the file itself holds it.
+URL_VERSION = "script URL"
+WAPPALYZER_JS = "Wappalyzer JS"
+CLEAN_VERSION = re.compile(r"^\d+(\.\d+)+(-[0-9A-Za-z.]+)?$")  # not "1.12.4.min"
+VERSION_CONTEXT = 24  # characters before a version found in a file, for its grep
 
 
 def _is_ip(host: str) -> bool:
@@ -53,7 +63,8 @@ def _is_ip(host: str) -> bool:
 class Evidence:
     """One sighting of a library version, kept so it can be checked again."""
 
-    method: str  # runtime, version banner, code signature, file hash, CDN URL
+    method: str  # runtime, version banner, code signature, file hash, CDN URL, script URL,
+    # Wappalyzer JS
     url: str  # the file, or for runtime the page as it ended up
     detail: str  # matched text, hash or URL; for runtime the expression
     page: str = ""  # page to load again: runtime page, or the page that loaded a script
@@ -76,6 +87,11 @@ class Problem:
     confirmed: bool
     status: Status
     reproduce: list[str]
+    # Where this copy lives when the library is loaded more than once on the site.
+    where: str = ""  # "global" (what the runtime check read) or the file's short path
+    global_version: str | None = None  # the global copy's version, when this one is not it
+    siblings: list[str] = field(default_factory=list)  # other copies not in the finding
+    info: PackageInfo | None = None  # where latest came from, deprecation and successor
 
 
 @dataclass
@@ -85,6 +101,7 @@ class Check:
     confirmed: bool
     good: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    refuted: bool = False  # only a URL gave this version and the file says otherwise
 
 
 def _quote(text: str) -> str:
@@ -98,11 +115,15 @@ def _looks_html(text: str) -> bool:
     return text.lstrip()[:15].lower().startswith(("<!doctype html", "<html"))
 
 
-async def reload_pages(ctx: TargetContext, urls: list[str]) -> BrowserData | None:
+async def reload_pages(
+    ctx: TargetContext, urls: list[str], chains: list[str] | None = None
+) -> BrowserData | None:
     """Load pages again in a fresh browser, for the second look at runtime detections."""
     if not urls or ctx.browser is None or browser_stage.unavailable_reason():
         return None
-    stage = browser_stage.BrowserStage(ctx.target, ctx.settings, frame_test=False)
+    stage = browser_stage.BrowserStage(
+        ctx.target, ctx.settings, js_chains=chains or [], frame_test=False
+    )
     try:
         return await stage.run(urls)
     except Exception:  # a second look that fails leaves the detection unconfirmed
@@ -119,6 +140,11 @@ class Library:
     runtime: dict[str, set[str]] = field(default_factory=dict)  # version -> expressions
     static: dict[str, set[str]] = field(default_factory=dict)  # version -> methods
     filename: set[str] = field(default_factory=set)
+    # version -> how: a filename, or Wappalyzer's script URL or JS property; only when the
+    # library has no runtime or static version of its own
+    candidates: dict[str, set[str]] = field(default_factory=dict)
+    refuted: set[str] = field(default_factory=set)  # URL versions the file itself did not hold
+    wappalyzer: str = ""  # Wappalyzer's name for it, to read its JS property again
     sources: dict[str, str] = field(default_factory=dict)  # version -> page (runtime)
     files: dict[str, str] = field(default_factory=dict)  # version -> JS file (static)
     present: bool = False
@@ -133,7 +159,7 @@ class Library:
 
     def confident_versions(self) -> list[str]:
         out = list(self.runtime)
-        for version in self.static:
+        for version in [*self.static, *self.candidates]:
             if all(versions.compare(version, v) != 0 for v in out):
                 out.append(version)
         return out
@@ -146,7 +172,24 @@ class Library:
                 label += " (expression not verified)"
             parts.append(label)
         parts.extend(sorted(self.static.get(version, set())))
+        parts.extend(sorted(self.candidates.get(version, set())))
         return ", ".join(parts) or "-"
+
+
+def version_text(text: str, version: str) -> str | None:
+    """The text around a version written out in a file, so grep -F finds it; None when the
+    file does not hold it. A version without a dot is too common to count."""
+    if "." not in version:
+        return None
+    found = re.search(r"(?<![\w.])v?" + re.escape(version) + r"(?!\d|\.\d)", text)
+    if found is None:
+        return None
+    line_start = text.rfind("\n", 0, found.start()) + 1
+    low = max(line_start, found.start() - VERSION_CONTEXT)
+    before = text[low : found.start()]
+    if low > line_start and " " in before:  # start at a word, not part way through one
+        before = before[before.index(" ") + 1 :]
+    return (before + found.group(0)).lstrip()
 
 
 def _key(npm: str | None, name: str) -> str:
@@ -205,8 +248,22 @@ class JSGoblin(Goblin):
         rows: list[list[str]] = []
         per_library: list[Finding] = []
         problems: list[Problem] = []
+        unknown: list[str] = []  # versioned by Wappalyzer, but no npm package to look up
         for lib in sorted(libs.values(), key=lambda item: item.name.lower()):
+            if lib.npm is None and lib.wappalyzer and lib.confident_versions():
+                unknown.extend(self._unlooked(ctx, lib, rows))
+                continue
             per_library.extend(self._assess(ctx, lib, intel, rows, problems))
+        if unknown:
+            per_library.append(
+                self.not_assessed(
+                    ctx.target,
+                    "Library versions not looked up",
+                    "Wappalyzer's fingerprints versioned these, but ProbeGoblin does not know "
+                    "their npm package, so CVEs and the latest version were not checked: "
+                    + ", ".join(unknown),
+                )
+            )
         result.findings.extend(self._grouped(ctx, per_library, problems))
         cve_rows = self._cve_rows(problems)
         if rows:
@@ -338,7 +395,47 @@ class JSGoblin(Goblin):
                 lib.static.setdefault(hit.version, set()).add(hit.method)
                 lib.files.setdefault(hit.version, url)
                 lib.add(hit.version, Evidence(hit.method, url, url, pages.get(url, "")))
+        self._candidates(ctx, libs, get, sources, pages)
         return libs
+
+    def _candidates(self, ctx: TargetContext, libs: dict[str, Library], get, sources, pages):
+        """Versions for libraries JSGoblin's own rules found no version for: one in the
+        script's filename, or one Wappalyzer's fingerprints read from a script URL or a JS
+        property. Each is checked again in verify like any other version."""
+        own = {key for key, lib in libs.items() if lib.confident_versions()}
+        for lib in libs.values():
+            if lib.key in own:
+                continue
+            for version in sorted(v for v in lib.filename if CLEAN_VERSION.match(v)):
+                url = lib.files.get(version, "")
+                lib.candidates.setdefault(version, set()).add("filename")
+                lib.add(version, Evidence(URL_VERSION, url, url, pages.get(url, "")))
+        scripts = [(loaded_by or ctx.target, url) for url, _, _, loaded_by in sources]
+        scripts += list(ctx.store.third_party_scripts)
+        for page_url, info in ctx.store.html.items():
+            scripts += [(page_url, urljoin(page_url, s.src)) for s in info.scripts]
+        properties = []
+        if ctx.browser is not None:
+            properties = [
+                (page.final_url or page.url, page.js_properties or {}) for page in ctx.browser.pages
+            ]
+        for seen in fingerprints.library_versions(list(dict.fromkeys(scripts)), properties):
+            if not CLEAN_VERSION.match(seen.version):
+                continue
+            npm, name = wappalyzer_package(seen.name, seen.version)
+            lib = get(npm, name)
+            if lib.key in own:
+                continue
+            lib.present = True
+            lib.wappalyzer = seen.name
+            lib.candidates.setdefault(seen.version, set()).add(f"Wappalyzer ({seen.method})")
+            if seen.method == "script URL":
+                lib.files.setdefault(seen.version, seen.url)
+                lib.add(seen.version, Evidence(URL_VERSION, seen.url, seen.url, seen.page))
+            else:
+                chain = seen.method.removeprefix("JS ")
+                lib.sources.setdefault(seen.version, seen.page)
+                lib.add(seen.version, Evidence(WAPPALYZER_JS, seen.page, chain, seen.page))
 
     # Second look: every version is checked again the way its reproduce step does it.
 
@@ -346,11 +443,14 @@ class JSGoblin(Goblin):
         wanted = [(lib, v) for lib in libs.values() for v in lib.confident_versions()]
         files: list[str] = []
         pages: list[str] = []
+        chains: list[str] = []
         for lib, version in wanted:
             for ev in lib.evidence.get(version, []):
-                if ev.method == "runtime":
+                if ev.method in ("runtime", WAPPALYZER_JS):
                     target = pages
                     url = ev.page
+                    if ev.method == WAPPALYZER_JS and ev.detail not in chains:
+                        chains.append(ev.detail)
                 elif ctx.client.scope.is_target(httpx.URL(ev.url)):
                     target, url = files, ev.url
                 else:
@@ -358,7 +458,7 @@ class JSGoblin(Goblin):
                 if url and url not in target:
                     target.append(url)
         fetched = await asyncio.gather(*(self._refetch(ctx, url) for url in files))
-        reloaded = await reload_pages(ctx, pages) if pages else None
+        reloaded = await reload_pages(ctx, pages, chains) if pages else None
         bodies: dict[str, tuple[str, bytes | None]] = {}
         failed: dict[str, str] = {}
         for url, page in zip(files, fetched, strict=True):
@@ -377,6 +477,11 @@ class JSGoblin(Goblin):
         visits = {p.url: p for p in reloaded.pages} if reloaded is not None else {}
         for lib, version in wanted:
             lib.checks[version] = self._check(lib, version, bodies, failed, visits, reloaded)
+            if lib.checks[version].refuted:  # back to "version unknown", with the URL's hint
+                lib.candidates.pop(version, None)
+                lib.evidence.pop(version, None)
+                lib.checks.pop(version, None)
+                lib.refuted.add(version)
 
     async def _refetch(self, ctx: TargetContext, url: str):
         try:
@@ -398,6 +503,7 @@ class JSGoblin(Goblin):
     ) -> Check:
         good: list[str] = []
         notes: list[str] = []
+        refuted = 0  # URL versions whose file was read again and does not hold them
         spec = next((k for k in jsruntime.libraries() if k.name == lib.name), None)
         for ev in lib.evidence.get(version, []):
             if ev.method == "runtime":
@@ -415,10 +521,34 @@ class JSGoblin(Goblin):
                 else:
                     notes.append(f"Runtime: {lib.name} not found on a second visit to {ev.page}")
                 continue
+            if ev.method == WAPPALYZER_JS:
+                page = visits.get(ev.page)
+                if page is None:
+                    why = "browser not available" if reloaded is None else "page limit reached"
+                    notes.append(f"Wappalyzer: {ev.page} not visited again ({why})")
+                    continue
+                value = (page.js_properties or {}).get(ev.detail)
+                again = fingerprints.js_version(lib.wappalyzer, ev.detail, value)
+                if again == version:
+                    good.append(f"Wappalyzer: {ev.detail} returned {version} again")
+                elif again:
+                    notes.append(f"Wappalyzer: {ev.detail} returned {again} on a second visit")
+                else:
+                    notes.append(f"Wappalyzer: {ev.detail} not found on a second visit")
+                continue
             body = bodies.get(ev.url)
             if body is None:
                 why = failed.get(ev.url) or "not loaded again on a second visit"
                 notes.append(f"{ev.url} could not be checked again ({why})")
+                continue
+            if ev.method == URL_VERSION:
+                text = version_text(body[0], version)
+                if text:
+                    good.append(f"The file holds the version from its URL: {text}")
+                    ev.fresh = text
+                else:
+                    notes.append(f"Version is from the script URL only; {ev.url} does not hold it")
+                    refuted += 1
                 continue
             hits = [
                 h for h in _retire.scan_content(ev.url, *body) if _key(h.npm, h.library) == lib.key
@@ -441,7 +571,9 @@ class JSGoblin(Goblin):
             else:
                 now = f" (it now shows {hits[0].version})" if hits else ""
                 notes.append(f"{ev.method.capitalize()} not found again in {ev.url}{now}")
-        return Check(bool(good), good, notes)
+        evidence = lib.evidence.get(version, [])
+        only_url = version not in lib.runtime and version not in lib.static
+        return Check(bool(good), good, notes, only_url and not good and refuted == len(evidence))
 
     async def intelligence(self, libs: dict[str, Library]) -> lookup.IntelReport:
         packages, eol, names = [], {}, []
@@ -470,10 +602,17 @@ class JSGoblin(Goblin):
         out: list[Finding] = []
         info = intel.info_by_name.get(lib.npm) if lib.npm else None
         latest = info.latest if info else None
-        latest_label = f"{latest} ({info.latest_date})" if info and latest else "-"
+        latest_label = _latest_label(info)
+        # Deprecated on npm or replaced by another package: no newer release will come.
+        replaced = bool(info and (info.deprecated or info.successor))
         detected = lib.confident_versions()
         if not detected:
             hint = f"filename suggests {', '.join(sorted(lib.filename))}" if lib.filename else ""
+            if lib.refuted:
+                hint = (
+                    f"script URL suggests {', '.join(sorted(lib.refuted))}, "
+                    "which the file does not hold"
+                )
             source = next(iter([*lib.files.values(), *lib.sources.values()]), ctx.target)
             rows.append(
                 [lib.name, "Unknown", hint or "present", latest_label, "-", "-", "Unknown", source]
@@ -484,7 +623,12 @@ class JSGoblin(Goblin):
                     status=Status.OBSERVATION,
                     affected_url=source,
                     observed=f"{lib.name} is loaded but its version could not be established"
-                    + (f" ({hint}; a filename alone is not trusted)" if hint else ""),
+                    + (f" ({hint})" if lib.refuted else "")
+                    + (
+                        f" ({hint}; a filename alone is not trusted)"
+                        if hint and not lib.refuted
+                        else ""
+                    ),
                     why_it_matters="CVE check not possible: version unknown.",
                     manual_steps=[
                         f"Check the {lib.name} version in the browser console or the file banner."
@@ -493,6 +637,7 @@ class JSGoblin(Goblin):
             )
             return out
         disagree = len(detected) > 1
+        first_problem = len(problems) if problems is not None else 0
         for version in detected:
             record = intel.libraries.get((lib.npm, version)) if lib.npm else None
             vulns = record.vulns if record else []
@@ -501,6 +646,9 @@ class JSGoblin(Goblin):
             statuses = []
             if outdated:
                 statuses.append("Outdated")
+            if replaced and info is not None:
+                statuses.append(f"Replaced by {info.successor}" if info.successor else "Deprecated")
+                outdated = True
             if vulns:
                 statuses.append("Known vulnerability")
             if eol and eol.startswith("EOL"):
@@ -541,6 +689,7 @@ class JSGoblin(Goblin):
                     source,
                 ]
             )
+            before = len(problems) if problems is not None else 0
             out.extend(
                 self._findings(
                     ctx,
@@ -556,7 +705,54 @@ class JSGoblin(Goblin):
                     problems,
                 )
             )
+            for problem in problems[before:] if problems is not None else []:
+                problem.info = info
+        if problems is not None and disagree:
+            self._locate(ctx, lib, detected, problems[first_problem:])
         return out
+
+    @staticmethod
+    def _unlooked(ctx: TargetContext, lib: Library, rows: list[list[str]]) -> list[str]:
+        """Table rows for a library with no npm package to look up; its labels for the
+        NOT ASSESSED finding."""
+        out = []
+        for version in lib.confident_versions():
+            check = lib.checks.get(version)
+            status = "Not looked up (no npm package)"
+            if check is not None and not check.confirmed:
+                status += ", Unconfirmed"
+            source = lib.files.get(version) or lib.sources.get(version, ctx.target)
+            rows.append([lib.name, version, lib.method(version), "-", "-", "-", status, source])
+            out.append(
+                f"{lib.name} {version}"
+                + (" (unconfirmed)" if check is not None and not check.confirmed else "")
+            )
+        return out
+
+    def _locate(
+        self, ctx: TargetContext, lib: Library, detected: list[str], found: list[Problem]
+    ) -> None:
+        """Say where each copy lives when one library is loaded in several versions: the one
+        the runtime check read is the global copy, the others are in their files (often a
+        private copy compiled into a bundle)."""
+        global_version = next((v for v in detected if v in lib.runtime), None)
+
+        def where(version: str) -> str:
+            if version == global_version:
+                return "global"
+            return self._short(ctx, lib.files.get(version) or lib.sources.get(version, ""))
+
+        listed = {p.version for p in found}
+        for p in found:
+            p.where = where(p.version)
+            if p.version != global_version:
+                p.global_version = global_version
+            for version in detected:
+                if version in listed:
+                    continue
+                check = lib.checks.get(version)
+                state = "unconfirmed" if check is not None and not check.confirmed else "current"
+                p.siblings.append(f"{version} ({where(version)}, {state})")
 
     def _reproduce(self, ctx: TargetContext, lib: Library, version: str, source: str) -> list[str]:
         steps = []
@@ -573,8 +769,14 @@ class JSGoblin(Goblin):
             if detect:
                 line += f" (typeof {detect} should not be 'undefined')"
             steps.append(line)
+        wappalyzer = next((e for e in evidence if e.method == WAPPALYZER_JS), None)
+        if runtime is None and wappalyzer is not None:
+            steps.append(
+                f"Open {wappalyzer.url} in a private window with extensions off and run in the "
+                f"DevTools console (top frame selected): {wappalyzer.detail}"
+            )
         ranked = sorted(
-            (e for e in evidence if e.method != "runtime"),
+            (e for e in evidence if e.method not in ("runtime", WAPPALYZER_JS)),
             key=lambda e: (e.method == "CDN URL", not e.fresh),
         )
         if ranked:
@@ -587,6 +789,8 @@ class JSGoblin(Goblin):
                 steps.append(f"{curl} | sha1sum  # expect {ev.detail.removeprefix('SHA-1 ')}")
             elif ev.method == "CDN URL":
                 steps.append(f"{curl} | head -c 400")
+            elif ev.method == URL_VERSION:
+                steps.append(f"{curl} | grep -oF {_quote(ev.fresh or version)}")
             else:
                 steps.append(f"{curl} | grep -oF {_quote(ev.fresh or ev.detail)}")
         return steps or [f"Open {source} in a browser and check the library version"]
@@ -788,7 +992,12 @@ class JSGoblin(Goblin):
         for p in grouped:
             facts = []
             if p.latest:
-                facts.append(f"latest {p.latest}")
+                facts.append(f"latest {_latest_text(p.info, p.latest)}")
+            if p.info and p.info.successor:
+                after = f" {p.info.successor_latest}" if p.info.successor_latest else ""
+                facts.append(f"replaced by {p.info.successor}{after}")
+            elif p.info and p.info.deprecated:
+                facts.append("deprecated by its maintainers")
             if p.fix:
                 facts.append(f"fixed in {p.fix}")
             if p.eol and p.eol.startswith("EOL"):
@@ -797,6 +1006,12 @@ class JSGoblin(Goblin):
                 facts.append("CVEs not checked" if p.cves_from is None else "no known CVEs")
             if not p.confirmed:
                 facts.append("version unconfirmed")
+            if p.where == "global":
+                facts.append("global copy")
+            elif p.global_version:
+                facts.append(f"global copy is {p.global_version}")
+            if p.siblings:
+                facts.append("also loaded: " + ", ".join(p.siblings))
             lines.append(
                 f"{p.name} {p.version} in {self._short(ctx, p.source)}"
                 + (f" ({', '.join(facts)})" if facts else "")
@@ -815,13 +1030,19 @@ class JSGoblin(Goblin):
                     f"  and {len(ranked) - CVES_PER_LIBRARY} more "
                     "(see the JavaScript library CVEs table)"
                 )
-            if p.fix:
+            successor = p.info.successor if p.info else None
+            if p.info and successor:
+                after = f" (latest {p.info.successor_latest})" if p.info.successor_latest else ""
+                fixes.append(f"{p.name}: move to {successor}{after}")
+            elif p.fix:
                 fixes.append(
                     f"{p.name}: upgrade to {p.fix} or later"
-                    + (f" (latest {p.latest})" if p.latest else "")
+                    + (f" (latest {_latest_text(p.info, p.latest)})" if p.latest else "")
                 )
+            elif p.info and p.info.deprecated:
+                fixes.append(f"{p.name}: move to a maintained alternative (deprecated)")
             elif p.latest:
-                fixes.append(f"{p.name}: plan an upgrade to {p.latest}")
+                fixes.append(f"{p.name}: plan an upgrade to {_latest_text(p.info, p.latest)}")
             else:
                 fixes.append(f"{p.name}: move to a supported release")
             files = [c for c in p.reproduce if c.startswith("curl")]
@@ -843,7 +1064,7 @@ class JSGoblin(Goblin):
             for v in sorted(p.vulns, key=lambda v: -(v.cvss_score or 0))
             if not v.id.startswith("retirejs:")
         ]
-        report_rows = [[p.name, p.version, _latest_cell(p), _cve_cell(p)] for p in grouped]
+        report_rows = _library_rows(grouped)
         finding = self.finding(
             title="Outdated JavaScript libraries",
             status=worst([p.status for p in grouped]),
@@ -901,7 +1122,7 @@ class JSGoblin(Goblin):
         lines = [
             f"Matched in {ev.url}: {ev.detail}"
             for ev in lib.evidence.get(version, [])
-            if ev.method not in ("runtime", "CDN URL")
+            if ev.method not in ("runtime", "CDN URL", URL_VERSION, WAPPALYZER_JS)
         ]
         if check is None:
             return lines
@@ -1082,11 +1303,47 @@ def _advisory_order(vuln) -> tuple:
     return (ORDER.index(vuln_level([vuln])), -(vuln.cvss_score or 0), vuln.label)
 
 
+def _latest_text(info: PackageInfo | None, latest: str) -> str:
+    """The latest release with where it came from when that is not npm's own package."""
+    text = latest + (" or later" if info and info.at_least else "")
+    if info and info.source not in ("npm", "none"):
+        text += f" ({info.source})"
+    return text
+
+
+def _latest_label(info: PackageInfo | None) -> str:
+    """Latest cell of the JavaScript libraries table: release, date and source."""
+    if info is None:
+        return "-"
+    if not info.latest:
+        why = f" ({info.note})" if info.note else ""
+        return f"Unknown{why}" if info.source != "npm" else "-"
+    where = ", ".join(x for x in (info.latest_date, info.source) if x)
+    text = info.latest + (" or later" if info.at_least else "") + f" ({where})"
+    if info.successor:
+        after = f" {info.successor_latest}" if info.successor_latest else ""
+        text += f"; replaced by {info.successor}{after}"
+    elif info.deprecated:
+        text += "; deprecated"
+    if info.note:
+        text += f"; {info.note}"
+    return text
+
+
 def _latest_cell(problem: Problem) -> str:
-    """The latest release, or Unsupported when the installed line is end of life."""
+    """The latest release, Unsupported when the installed line is end of life, or what replaced
+    the package."""
+    info = problem.info
+    if info and info.successor:
+        after = f" {info.successor_latest}" if info.successor_latest else ""
+        return f"Replaced by {info.successor}{after}"
     if problem.eol and problem.eol.startswith("EOL"):
         return f"Unsupported (latest {problem.latest})" if problem.latest else "Unsupported"
-    return problem.latest or "Unknown"
+    if info and info.deprecated:
+        return f"Deprecated (latest {problem.latest})" if problem.latest else "Deprecated"
+    if problem.latest:
+        return problem.latest + (" or later" if info and info.at_least else "")
+    return "Unknown"
 
 
 def _cve_cell(problem: Problem) -> str:
@@ -1100,3 +1357,28 @@ def _cve_cell(problem: Problem) -> str:
     if without:
         ids.append(f"{without} advisor{'y' if without == 1 else 'ies'} without a CVE")
     return ", ".join(ids)
+
+
+def _library_rows(problems: list[Problem]) -> list[list[str]]:
+    """One row per library. A library loaded in several versions lists each with where it
+    lives, and its latest and CVE cells say which version each part is about."""
+    by_name: dict[str, list[Problem]] = {}
+    for p in problems:
+        by_name.setdefault(p.name, []).append(p)
+    rows = []
+    for name, copies in by_name.items():
+        if len(copies) == 1 and not copies[0].siblings:
+            p = copies[0]
+            rows.append([name, p.version, _latest_cell(p), _cve_cell(p)])
+            continue
+        installed = [f"{p.version} ({p.where})" if p.where else p.version for p in copies]
+        installed += copies[0].siblings
+        latest = {_latest_cell(p) for p in copies}
+        latest_cell = (
+            latest.pop()
+            if len(latest) == 1
+            else "; ".join(f"{p.version}: {_latest_cell(p)}" for p in copies)
+        )
+        cves = "; ".join(f"{p.version}: {_cve_cell(p)}" for p in copies)
+        rows.append([name, ", ".join(installed), latest_cell, cves])
+    return rows

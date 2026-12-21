@@ -191,6 +191,10 @@ class Engine:
             from probegoblin.modules import _fingerprints
 
             chains, queries = _fingerprints.browser_queries()
+        elif "JSGoblin" in names:  # library versions Wappalyzer reads from JS properties
+            from probegoblin.modules import _fingerprints
+
+            chains = _fingerprints.library_chains()
         stage = browser_stage.BrowserStage(
             ctx.target,
             self.settings,

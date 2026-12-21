@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from probegoblin.core import datafiles
+from probegoblin.core import datafiles, jsruntime
 from probegoblin.core.cookies import parse_set_cookie
 from probegoblin.core.discovery import PageStore
 
@@ -411,3 +412,119 @@ def cpe_for(name: str) -> str | None:
         if fp.name == name:
             return fp.cpe
     return None
+
+
+# JavaScript libraries: what JSGoblin hands to its own CVE checks when its rules miss them.
+LIBRARY_CATEGORIES = ("JavaScript", "UI frameworks")
+
+
+@dataclass
+class Sighting:
+    """A library version one fingerprint pattern read, and where it read it."""
+
+    name: str
+    version: str
+    method: str  # "script URL" or "JS <chain>"
+    url: str  # the script for a script URL, the page for a JS property
+    page: str  # the page that loaded it
+
+
+@lru_cache(maxsize=1)
+def _wappalyzer_npm() -> dict:
+    return tomllib.loads(datafiles.read_text("wappalyzer_npm.toml"))
+
+
+def wappalyzer_package(name: str, version: str) -> tuple[str | None, str]:
+    """npm package and display name for a library Wappalyzer named."""
+    data = _wappalyzer_npm()
+    runtime = {spec.name: spec for spec in jsruntime.libraries()}
+    spec = runtime.get(data.get("alias", {}).get(name, name))
+    if spec is not None:
+        return spec.npm, spec.name
+    split = data.get("split", {}).get(name)
+    if split:
+        return split.get(version.split(".")[0], split.get("*")) or None, name
+    return data.get("npm", {}).get(name), name
+
+
+def _has_package(name: str) -> bool:
+    data = _wappalyzer_npm()
+    runtime = {spec.name for spec in jsruntime.libraries()}
+    return (
+        data.get("alias", {}).get(name, name) in runtime
+        or name in data.get("npm", {})
+        or name in data.get("split", {})
+    )
+
+
+@lru_cache(maxsize=1)
+def library_fingerprints() -> list[Fingerprint]:
+    """Fingerprints for JavaScript libraries that can read a version from a script URL or a
+    JS property: the evidence JSGoblin can check again. A library category, or any category
+    when the name maps to an npm package (DPlayer is a video player, for example)."""
+    fingerprints, categories = load()
+    out = []
+    for fp in fingerprints:
+        names = [categories.get(c, "") for c in fp.categories]
+        library = any(word in name for name in names for word in LIBRARY_CATEGORIES)
+        if not library and not _has_package(fp.name):
+            continue
+        patterns = fp.script_src + [p for ps in fp.js.values() for p in ps]
+        if any(_reads_version(p) for p in patterns):
+            out.append(fp)
+    return out
+
+
+def library_chains() -> list[str]:
+    """JS properties the browser should read for library versions."""
+    return sorted({chain for fp in library_fingerprints() for chain in fp.js})
+
+
+def _reads_version(pattern: Pattern) -> bool:
+    # Wappalyzer marks shared properties (_.VERSION is Lodash or Underscore) confidence 0.
+    return bool(pattern.version) and pattern.confidence >= 50
+
+
+def _version(patterns: list[Pattern], value) -> str | None:
+    for pattern in patterns:
+        if not _reads_version(pattern):
+            continue
+        hit, version = pattern.match(str(value))
+        if hit and version:
+            return version
+    return None
+
+
+def library_versions(
+    scripts: list[tuple[str, str]], pages: list[tuple[str, dict]]
+) -> list[Sighting]:
+    """Library versions from script URLs (page, src) and JS properties (page, properties)."""
+    out: list[Sighting] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def add(sighting: Sighting) -> None:
+        key = (sighting.name, sighting.version, sighting.method, sighting.url)
+        if key not in seen:
+            seen.add(key)
+            out.append(sighting)
+
+    for fp in library_fingerprints():
+        for page, src in scripts:
+            version = _version(fp.script_src, src)
+            if version:
+                add(Sighting(fp.name, version, "script URL", src, page))
+        for page, properties in pages:
+            for chain, patterns in fp.js.items():
+                if chain in properties:
+                    version = _version(patterns, properties[chain])
+                    if version:
+                        add(Sighting(fp.name, version, f"JS {chain}", page, page))
+    return out
+
+
+def js_version(name: str, chain: str, value) -> str | None:
+    """The version a library's JS property pattern reads from a value, for a second look."""
+    fp = next((f for f in library_fingerprints() if f.name == name), None)
+    if fp is None or chain not in fp.js:
+        return None
+    return _version(fp.js[chain], value)

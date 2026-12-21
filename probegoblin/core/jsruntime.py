@@ -178,8 +178,12 @@ EVALUATOR = r"""
   for (const e of entries) {
     if ((e.unless || []).some((u) => walk(window, u) !== undefined)) continue;
     const present = e.detect ? walk(window, e.detect) !== undefined : false;
+    // A version read from the same global as detect counts only when detect is there: it
+    // tells apart libraries that share a global (_ is Lodash or Underscore).
+    const root = e.detect ? e.detect[0] : null;
     let found = null;
     for (let i = 0; i < e.version.length; i++) {
+      if (!present && root !== null && e.version[i].some((p) => p.path && p.path[0] === root)) continue;
       const values = e.version[i].map(part);
       if (values.some((v) => v === undefined || v === null || typeof v === 'object' || typeof v === 'function')) continue;
       let text = values.join('').trim();
