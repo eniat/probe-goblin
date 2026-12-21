@@ -319,6 +319,10 @@ def test_lookups_down_use_retirejs_and_never_claim_a_clean_result():
     cves = next(t for t in result.tables if t.title == "JavaScript library CVEs")
     assert all(r[-1] == "RetireJS (offline)" for r in cves.rows)
     assert "and 4 more (see the JavaScript library CVEs table)" in issue.observed
+    assert issue.markdown.splitlines()[2] == (
+        "| jQuery | 1.8.3 | Unknown | CVE-2012-6708, CVE-2015-9251, CVE-2019-11358, "
+        "CVE-2020-11023, CVE-2020-7656, 2 advisories without a CVE |"
+    )
     assert "bundled with ProbeGoblin" in issue.why_it_matters
     assert all("retirejs:" not in ref for ref in issue.references)
     # No source knows Alpine.js: never "0" or "no known vulnerability matched".
@@ -362,11 +366,12 @@ def test_outdated_libraries_are_one_finding_at_the_worst_level():
     assert not [f for f in result.findings if " is outdated" in f.title]
     # The same libraries as a Markdown table, for pasting into a report.
     md = found.markdown.splitlines()
-    assert md[0] == (
-        "| Library | Version | Latest | Fixed in | Advisory | Level | CVSS | Affected |"
-    )
-    assert md[2].startswith("| jQuery | 1.12.4 | 4.1.0 | 3.5.0 | CVE-2020-11022 | MEDIUM |")
-    assert md[-1] == "| Lodash | 4.17.15 | 4.17.21 | - | No known CVEs | - | - | - |"
+    assert md == [
+        "| Library | Installed version | Latest version | CVEs |",
+        "| --- | --- | --- | --- |",
+        "| jQuery | 1.12.4 | Unsupported (latest 4.1.0) | CVE-2020-11022 |",
+        "| Lodash | 4.17.15 | 4.17.21 | None known |",
+    ]
     page = export.to_html(
         [TargetResult(target=TARGET, host="app.example.com", modules=[result])],
         Settings(),

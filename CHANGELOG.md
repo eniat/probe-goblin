@@ -11,7 +11,7 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 - `Outdated JavaScript libraries` reads as a report entry: a line per library with its version, file, latest release and fixed version, and its top 3 advisories on one line each, worst first. Detection and confirmation detail is no longer repeated there; it stays in the JavaScript libraries table. Fix gives one upgrade line and Reproduce one command per library.
 - New `JavaScript library CVEs` table with every advisory for those libraries: level, CVSS, affected range, fixed version, EPSS, CISA KEV and source.
 - Advisories without a CVE show as `No CVE (RetireJS)`.
-- HTML report: `Outdated JavaScript libraries` has a Markdown row under Reproduce with its libraries and advisories as a table ready to paste into a report, and every table has a Copy as Markdown button. The JSON carries the same table in the finding's `markdown` field.
+- HTML report: `Outdated JavaScript libraries` has a Markdown row under Reproduce with a table ready to paste into a report: Library, Installed version, Latest version (Unsupported when the installed line is end of life) and CVEs, one row per library. Every table has a Copy as Markdown button. The JSON carries the same table in the finding's `markdown` field.
 - HTML report: multi-line Fix text keeps its line breaks.
 
 ## [0.1.2] - 2026-12-16

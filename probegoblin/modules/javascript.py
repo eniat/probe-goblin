@@ -843,22 +843,7 @@ class JSGoblin(Goblin):
             for v in sorted(p.vulns, key=lambda v: -(v.cvss_score or 0))
             if not v.id.startswith("retirejs:")
         ]
-        report_rows = []
-        for p in grouped:
-            ranked = sorted(p.vulns, key=_advisory_order)
-            for vuln in ranked or [None]:
-                report_rows.append(
-                    [
-                        p.name,
-                        p.version,
-                        p.latest or "-",
-                        p.fix or "-",
-                        vuln.label if vuln else "No known CVEs",
-                        vuln_level([vuln]).name if vuln else "-",
-                        f"{vuln.cvss_score:g}" if vuln and vuln.cvss_score is not None else "-",
-                        (vuln.affected or "-") if vuln else "-",
-                    ]
-                )
+        report_rows = [[p.name, p.version, _latest_cell(p), _cve_cell(p)] for p in grouped]
         finding = self.finding(
             title="Outdated JavaScript libraries",
             status=worst([p.status for p in grouped]),
@@ -873,18 +858,7 @@ class JSGoblin(Goblin):
             ],
             references=list(dict.fromkeys(references))[:5],
             markdown=markdown.table(
-                [
-                    "Library",
-                    "Version",
-                    "Latest",
-                    "Fixed in",
-                    "Advisory",
-                    "Level",
-                    "CVSS",
-                    "Affected",
-                ],
-                report_rows,
-                grouped=4,
+                ["Library", "Installed version", "Latest version", "CVEs"], report_rows
             ),
         )
         return [finding, *rest]
@@ -1106,3 +1080,23 @@ def _short_summary(summary: str) -> str:
 def _advisory_order(vuln) -> tuple:
     """Worst level first, then the highest CVSS score, then by name."""
     return (ORDER.index(vuln_level([vuln])), -(vuln.cvss_score or 0), vuln.label)
+
+
+def _latest_cell(problem: Problem) -> str:
+    """The latest release, or Unsupported when the installed line is end of life."""
+    if problem.eol and problem.eol.startswith("EOL"):
+        return f"Unsupported (latest {problem.latest})" if problem.latest else "Unsupported"
+    return problem.latest or "Unknown"
+
+
+def _cve_cell(problem: Problem) -> str:
+    """Every CVE for the installed version, worst first; advisories without a CVE are counted."""
+    if not problem.vulns:
+        return "CVEs not checked" if problem.cves_from is None else "None known"
+    ranked = sorted(problem.vulns, key=_advisory_order)
+    ids = list(dict.fromkeys(c for v in ranked for c in v.cves))
+    ids += [v.id for v in ranked if not v.cves and not v.id.startswith("retirejs:")]
+    without = sum(1 for v in ranked if not v.cves and v.id.startswith("retirejs:"))
+    if without:
+        ids.append(f"{without} advisor{'y' if without == 1 else 'ies'} without a CVE")
+    return ", ".join(ids)
