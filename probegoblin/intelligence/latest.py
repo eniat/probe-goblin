@@ -10,10 +10,12 @@ from functools import lru_cache
 
 from probegoblin.core import datafiles
 from probegoblin.intelligence import npm_registry, versions
-from probegoblin.intelligence.cache import IntelClient
+from probegoblin.intelligence.cache import IntelClient, SourceError
 from probegoblin.intelligence.npm_registry import PackageInfo
 
 GITHUB = "https://api.github.com/repos"
+TAGS_PER_PAGE = 100
+MAX_TAG_PAGES = 30  # GitHub lists tags by name, not date: the newest can be on any page
 # A release tag: v1.2.3, 1.2.3 or 3.0.2-RELEASE; not 2.0.0-rc1 or 1.0-beta
 TAG = re.compile(r"^v?(\d+(?:\.\d+)+)(?:[-_.]?(?:release|final|ga))?$", re.I)
 
@@ -41,7 +43,17 @@ async def info(client: IntelClient, package: str, version: str | None) -> Packag
             note=note,
         )
     if source.get("github"):
-        found = await github(client, source["github"])
+        try:
+            found = await github(client, source["github"])
+        except SourceError as exc:  # any page failed: unknown, never a partial answer
+            failed = f"lookup failed: {exc}"
+            return PackageInfo(
+                None,
+                None,
+                None,
+                source=f"GitHub {source['github']}",
+                note=f"{note}; {failed}" if note else failed,
+            )
         if found is None:  # the repository moved or has no release: unknown, never a guess
             return PackageInfo(None, None, None, source=f"GitHub {source['github']}", note=note)
         latest, date = found
@@ -73,10 +85,22 @@ async def github(client: IntelClient, repo: str) -> tuple[str, str | None] | Non
         found = TAG.match(str(release.get("tag_name") or ""))
         if found:
             return found.group(1), (release.get("published_at") or "")[:10] or None
-    tags = await client.json(
-        "GitHub releases", f"{GITHUB}/{repo}/tags", headers=headers, params={"per_page": "100"}
-    )
-    names = [TAG.match(str(t.get("name") or "")) for t in tags or [] if isinstance(t, dict)]
+    tags: list = []
+    for page in range(1, MAX_TAG_PAGES + 1):
+        batch = await client.json(
+            "GitHub releases",
+            f"{GITHUB}/{repo}/tags",
+            headers=headers,
+            params={"per_page": str(TAGS_PER_PAGE), "page": str(page)},
+        )
+        if batch is None and page == 1:  # no such repository
+            return None
+        if not isinstance(batch, list):
+            raise SourceError(f"api.github.com gave no tag list for {repo} page {page}")
+        tags.extend(batch)
+        if len(batch) < TAGS_PER_PAGE:
+            break
+    names = [TAG.match(str(t.get("name") or "")) for t in tags if isinstance(t, dict)]
     found_versions = [m.group(1) for m in names if m]
     if not found_versions:
         return None

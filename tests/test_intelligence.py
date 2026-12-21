@@ -335,3 +335,65 @@ def test_npm_package_too_large_falls_back_to_its_latest_release(client, monkeypa
     respx.get("https://registry.npmjs.org/next/latest").respond(json={"version": "16.5.3"})
     info = run(npm_registry.info(client, "next", "15.0.0"))
     assert info.latest == "16.5.3" and info.latest_date is None
+
+
+def tag_pages(pages):
+    """respx side effect serving /tags by its page parameter; a page given as an int fails."""
+
+    def handler(request):
+        page = int(request.url.params.get("page", "1"))
+        body = pages[page - 1] if page <= len(pages) else []
+        if isinstance(body, int):
+            return httpx.Response(body)
+        return httpx.Response(200, json=[{"name": name} for name in body])
+
+    return handler
+
+
+@respx.mock
+def test_github_tags_on_a_later_page_are_read(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/mootools/mootools-core/releases/latest").respond(404)
+    old = [f"9.{minor}.{patch}" for minor in range(10) for patch in range(10)]  # 100 tags
+    route = respx.get(url__startswith="https://api.github.com/repos/mootools/mootools-core/tags")
+    route.side_effect = tag_pages([old, ["10.6.0", "10.5.1"]])
+    info = run(latest.info(client, "mootools", "9.0.0"))
+    assert info.latest == "10.6.0"
+    assert [c.request.url.params["page"] for c in route.calls] == ["1", "2"]
+
+
+@respx.mock
+def test_github_short_first_page_makes_one_request(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/mootools/mootools-core/releases/latest").respond(404)
+    route = respx.get(url__startswith="https://api.github.com/repos/mootools/mootools-core/tags")
+    route.side_effect = tag_pages([["1.6.0", "1.5.2"]])
+    assert run(latest.info(client, "mootools", "1.4.5")).latest == "1.6.0"
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_github_failure_on_a_later_page_gives_unknown(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/mootools/mootools-core/releases/latest").respond(404)
+    old = [f"9.{minor}.{patch}" for minor in range(10) for patch in range(10)]
+    route = respx.get(url__startswith="https://api.github.com/repos/mootools/mootools-core/tags")
+    route.side_effect = tag_pages([old, 500])
+    info = run(latest.info(client, "mootools", "9.0.0"))
+    assert info.latest is None and info.source == "GitHub mootools/mootools-core"
+    assert "lookup failed: api.github.com returned 500" in info.note
+
+
+@respx.mock
+def test_github_tag_pages_stop_at_the_cap(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://api.github.com/repos/mootools/mootools-core/releases/latest").respond(404)
+    full = [f"1.0.{n}" for n in range(100)]
+    route = respx.get(url__startswith="https://api.github.com/repos/mootools/mootools-core/tags")
+    route.side_effect = tag_pages([full] * 40)
+    assert run(latest.info(client, "mootools", "1.0.0")).latest == "1.0.99"
+    assert route.call_count == latest.MAX_TAG_PAGES
