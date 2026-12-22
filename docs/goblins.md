@@ -159,7 +159,11 @@ Requests are extra Python requests beyond the shared page store.
     - A source that stops answering (a repository moved, for example) leaves latest Unknown, never a guess.
     - A package its maintainers deprecated, or one replaced by another (popper.js by `@popperjs/core`, Fancybox 3 by `@fancyapps/ui`, raven-js by `@sentry/browser`), counts as outdated even at its last release. The finding says what replaced it and Fix says to move to it; the Markdown table's Latest version says `Replaced by ...` or `Deprecated`.
     - The JavaScript libraries table's Latest column gives the release, its date and source, for example `4.1.0 (2026-11-17, npm)`. Findings name the source only when it is not npm.
-    - Fix ends with a link to where the latest release is published: the npm page, the project's GitHub tags, SheetJS's CDN, or the page of the package that replaced it. The page always shows the newest release, so the link does not go out of date with the report.
+    - Every upgrade line in Fix ends with a link to where to get the latest release, in the grouped finding and in single library findings, for example `jQuery: upgrade to 3.5.0 or later (latest 4.1.0): https://jquery.com/download/`. The fixed version and the latest are both named, as the fix is often in the release line already in use.
+        - The link is the project's own download page for common libraries (the `download` key in `latest_sources.toml`: jQuery, jQuery UI, Bootstrap, AngularJS, Vue, React, Moment.js, Lodash, DOMPurify, Select2, DataTables, Chart.js, TinyMCE and CKEditor). A `download` key does not change where the latest version is read from.
+        - Otherwise it is the source the latest version came from: the project's GitHub releases, or its tags when it publishes no releases, SheetJS's CDN, or the npm page of the package that was looked up.
+        - A replaced library links to its successor. A deprecated one with nothing to replace it says to move to a maintained alternative and has no link.
+        - A link is never split across lines. One too long for its column gets a line of its own in the terminal and in `--save`.
 - When no online source answers (a client network with restricted outbound access, for example), CVEs come from the RetireJS data bundled with ProbeGoblin, marked `RetireJS (offline)` in the table and in each finding. Levels then come from RetireJS's own low, medium and high ratings, as it has no CVSS scores, and newer advisories may be missing.
 - When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
 - Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
@@ -213,7 +217,7 @@ Requests are extra Python requests beyond the shared page store.
     - Anything not listed keeps testssl's rating.
 - Everything testssl rates LOW or worse is shown. A check ProbeGoblin does not know, for example one a newer testssl adds, goes in the group `Other` with testssl's rating. HSTS, HPKP, BREACH, cookie flags and the security header list belong to other Goblins; `cert_caIssuers` and `overall_grade` repeat the trust finding and the summary line.
 - With several certificates each is assessed, marked `(certificate 2)` and so on.
-- The CAA record, key usage, session ticket lifetime, signature algorithms, F5 BIG-IP cookie, private IP in a header and redirect to plain HTTP appear only when rated. The last two are left to LeakGoblin and RedirectGoblin when those raised them.
+- The CAA record, key usage, session ticket lifetime, signature algorithms, post-quantum key exchange, F5 BIG-IP cookie, Age header, private IP in a header and redirect to plain HTTP appear only when rated. The last two are left to LeakGoblin and RedirectGoblin when those raised them.
 - `--testssl-json <folder>` keeps testssl's raw JSON for each target, also after a timeout.
 - Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each.
 - Requests: none from ProbeGoblin (testssl makes its own connections).

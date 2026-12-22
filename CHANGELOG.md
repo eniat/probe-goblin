@@ -15,7 +15,10 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 - JavaScript library versions are read from the files' own banners, for example `bootbox.js 5.5.2` or a `Version: 5.0.3` line under the library's name. The method shows as `file banner`. A version the banner gives for another library or a licence is never used.
 - Optional retire.js second opinion on JavaScript libraries, when the `retire` command is installed (`npm install -g retire`), with its time limit in the config file.
 - npm packages for about 100 more library names, including typeahead.js, Inputmask, intl-tel-input, Bootstrap Table, Lightbox, iCheck and Selectize, each checked against npm.
-- Fix gives a link to where each JavaScript library's latest release is published: its npm page, its GitHub tags, or the package that replaced it. Links in Fix are clickable in the HTML report.
+- Every upgrade line in Fix ends with a link to where to get the latest version, in `Outdated JavaScript libraries` and in single library findings, for example `jQuery: upgrade to 3.5.0 or later (latest 4.1.0): https://jquery.com/download/`.
+    - Common libraries (jQuery, jQuery UI, Bootstrap, AngularJS, Vue, React, Moment.js, Lodash, DOMPurify, Select2, DataTables, Chart.js, TinyMCE and CKEditor) link to their own download page, set by the new `download` key in `latest_sources.toml`. The key does not change where the latest version is read from.
+    - Others link to where the latest version came from: the project's GitHub releases (its tags when it publishes no releases), SheetJS's CDN, or the npm page. A replaced library links to its successor.
+    - Links are clickable in the HTML report and are never split across lines there, in the terminal or in `--save`.
 - Wappalyzer's `xhr` and `css` fingerprints, from the requests and stylesheets the browser already loaded.
 - Pre-flight says when the RetireJS or webappanalyzer data is more than 30 days old, and when the estimate is over the request cap.
 
@@ -31,7 +34,9 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 - Express directory listings (`listing directory /ftp`) and Node.js stack traces in Express's HTML error pages were not recognised, and API paths that answered with an error page were never read for stack traces.
 - Scripts were taken from a single page app's catch-all pages, where their relative paths are wrong, so up to 30 requests went to URLs that do not exist, the real scripts on other pages could be crowded out, and `Some JavaScript files not scanned` listed them. Catch-all and not-found pages are no longer script sources.
 - `<base href>` is followed when links and scripts are resolved. A base on another host makes them third-party scripts, which are never requested.
-- testssl results whose check was not in a known group were dropped even when rated, such as `DNS_CAArecord`, `cookie_bigip_f5`, `ipv4_in_header` and `cert_ocspRevoked`, as was every certificate check on a server with several certificates. All results rated LOW or worse are now shown, unknown ones under `Other`.
+- testssl results whose check was not in a known group were dropped even when rated, such as `DNS_CAArecord`, `cookie_bigip_f5`, `ipv4_in_header` and `cert_ocspRevoked`, as was every certificate check on a server with several certificates. All results rated LOW or worse are now shown, unknown ones under `Other`. testssl 3.2's post-quantum key exchange check (`FS_KEMs`, rated MEDIUM when a server offers none) is one of them.
+- A deprecated library with nothing to replace it was told to upgrade when it had a known vulnerability. Fix now says to move to a maintained alternative, without a link.
+- Single library findings ignored that a library had been replaced or deprecated, and told the reader to upgrade it. They now use the same line as the grouped finding.
 - `probegoblin update` never refreshed `wappalyzer_npm.toml` and `latest_sources.toml`, although 0.1.3 said it did.
 - RetireJS's lodash pattern could not be compiled in Python and was dropped silently. It now works, a test covers every bundled pattern, and `probegoblin update` names any it cannot use.
 - A script's license file under `/api-docs/` was treated as an API page and reported for caching and CORS.

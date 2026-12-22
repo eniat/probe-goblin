@@ -38,6 +38,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "-f",
         [
             "FS",
+            "FS_KEMs",
             "FS_ECDHE_curves",
             "DH_groups",
             "FS_TLS12_sig_algs",
@@ -102,7 +103,11 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "GREASE",
         ],
     ),
-    ("HTTP response", "-h", ["insecure_redirect", "ipv4_in_header", "cookie_bigip_f5"]),
+    (
+        "HTTP response",
+        "-h",
+        ["insecure_redirect", "ipv4_in_header", "cookie_bigip_f5", "HTTP_headerAge"],
+    ),
     # Anything else testssl rates LOW or worse, so a check a newer testssl adds is never lost.
     ("Other", "", []),
 ]
@@ -125,6 +130,8 @@ SKIP_PREFIXES = ("HSTS_", "HPKP_")
 # are detail that would bury the rest of the table.
 QUIET = {
     "pre_128cipher",
+    "FS_KEMs",
+    "HTTP_headerAge",
     "FS_TLS12_sig_algs",
     "FS_TLS13_sig_algs",
     "TLS_session_ticket",
@@ -208,6 +215,7 @@ LABELS = {
     "cipherlist_STRONG_FS": "Strong ciphers with forward secrecy",
     "cipher_order": "Server picks the cipher",
     "FS": "Forward secrecy",
+    "FS_KEMs": "Post-quantum key exchange",
     "FS_ECDHE_curves": "ECDHE curves",
     "DH_groups": "DH groups",
     "cert_chain_of_trust": "Chain of trust",
@@ -252,6 +260,7 @@ LABELS = {
     "DNS_CAArecord": "DNS CAA record",
     "insecure_redirect": "Redirect to plain HTTP",
     "ipv4_in_header": "Private IP address in a header",
+    "HTTP_headerAge": "Age header",
     "cookie_bigip_f5": "F5 BIG-IP cookie",
 }
 # The colours testssl.sh 3.2 prints each rating in, so the table reads like testssl's own output.

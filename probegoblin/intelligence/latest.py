@@ -26,17 +26,29 @@ def sources() -> dict[str, dict]:
     return tomllib.loads(datafiles.read_text("latest_sources.toml"))
 
 
-def release_page(package: str | None) -> str | None:
-    """The page a person opens to get the latest release: the same source info() reads, or the
-    package that replaced this one. None when there is no public release list."""
+def download_page(package: str | None, found: PackageInfo | None = None) -> str | None:
+    """The page a person opens to get the latest release: the project's own download page when
+    latest_sources.toml names one, else the source info() read. found is what info() gave. A
+    replaced package gives its successor's page. None when there is nowhere to send them: no
+    public release list, or deprecated with nothing named to replace it."""
     source = sources().get(package or "", {})
-    if not package or source.get("none"):
+    if not package:
         return None
-    if source.get("github"):  # every project has tags there, not all publish releases
-        return f"https://github.com/{source['github']}/tags"
+    if source.get("successor"):
+        return download_page(source["successor"])
+    if found is not None and found.deprecated:
+        return None
+    if source.get("download"):
+        return str(source["download"])
+    if source.get("none"):
+        return None
+    if source.get("github"):
+        # Only a release has a date. A project that only tags has an empty releases page.
+        page = "releases" if found is not None and found.latest_date else "tags"
+        return f"https://github.com/{source['github']}/{page}"
     if source.get("url"):
         return str(source["url"])
-    return f"{NPM_PAGE}/{source.get('npm') or source.get('successor') or package}"
+    return f"{NPM_PAGE}/{source.get('npm') or package}"
 
 
 async def info(client: IntelClient, package: str, version: str | None) -> PackageInfo | None:

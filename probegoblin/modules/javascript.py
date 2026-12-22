@@ -30,7 +30,7 @@ from probegoblin.core.models import (
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
-from probegoblin.intelligence.latest import release_page
+from probegoblin.intelligence.latest import download_page
 from probegoblin.intelligence.npm_registry import PackageInfo
 from probegoblin.modules import _banners, _retire
 from probegoblin.modules import _fingerprints as fingerprints
@@ -823,11 +823,12 @@ class JSGoblin(Goblin):
                     check,
                     cves_from,
                     problems,
+                    info,
                 )
             )
             for problem in problems[before:] if problems is not None else []:
                 problem.info = info
-                problem.page = release_page(lib.npm)
+                problem.page = download_page(lib.npm, info)
         if problems is not None and disagree:
             self._locate(ctx, lib, detected, problems[first_problem:])
         return out
@@ -929,10 +930,10 @@ class JSGoblin(Goblin):
         check: Check | None = None,
         cves_from: str | None = "online",
         problems: list[Problem] | None = None,
+        info: PackageInfo | None = None,
     ) -> list[Finding]:
         reproduce = self._reproduce(ctx, lib, version, source)
-        page = release_page(lib.npm)
-        where = f"\nLatest release: {page}" if page else ""
+        page = download_page(lib.npm, info)
         method = lib.method(version)
         out: list[Finding] = []
         confirmed = check is None or check.confirmed
@@ -1011,13 +1012,7 @@ class JSGoblin(Goblin):
                     observed=f"Detected by {method}\n" + "\n".join(seen + lines),
                     expected=f"{target} or later" if target else None,
                     why_it_matters=why,
-                    remediation=(
-                        f"Upgrade {lib.name} to {target} or later"
-                        + (f" (latest {latest})." if latest else ".")
-                        if target
-                        else f"Upgrade {lib.name} to a fixed release."
-                    )
-                    + where,
+                    remediation=_upgrade(lib.name, target, latest, info, page),
                     reproduce=reproduce,
                     manual_steps=([] if confirmed else [confirm_step])
                     + [
@@ -1065,7 +1060,7 @@ class JSGoblin(Goblin):
                     + (f"; {eol}" if eol else "")
                     + "".join(f"\n{line}" for line in seen),
                     why_it_matters=why,
-                    remediation=f"Plan an upgrade to {latest}.{where}" if latest else None,
+                    remediation=_upgrade(lib.name, None, latest, info, page),
                     reproduce=reproduce,
                     manual_steps=[] if status != Status.MANUAL_CHECK else [confirm_step],
                 )
@@ -1154,23 +1149,7 @@ class JSGoblin(Goblin):
                     f"  and {len(ranked) - CVES_PER_LIBRARY} more "
                     "(see the JavaScript library CVEs table)"
                 )
-            successor = p.info.successor if p.info else None
-            if p.info and successor:
-                after = f" (latest {p.info.successor_latest})" if p.info.successor_latest else ""
-                fixes.append(f"{p.name}: move to {successor}{after}")
-            elif p.fix:
-                fixes.append(
-                    f"{p.name}: upgrade to {p.fix} or later"
-                    + (f" (latest {_latest_text(p.info, p.latest)})" if p.latest else "")
-                )
-            elif p.info and p.info.deprecated:
-                fixes.append(f"{p.name}: move to a maintained alternative (deprecated)")
-            elif p.latest:
-                fixes.append(f"{p.name}: plan an upgrade to {_latest_text(p.info, p.latest)}")
-            else:
-                fixes.append(f"{p.name}: move to a supported release")
-            if p.page:
-                fixes[-1] += f", see {p.page}"
+            fixes.append(_upgrade(p.name, p.fix, p.latest, p.info, p.page))
             files = [c for c in p.reproduce if c.startswith("curl")]
             reproduce.append((files or p.reproduce)[0])
         why = (
@@ -1436,6 +1415,27 @@ def _latest_text(info: PackageInfo | None, latest: str) -> str:
     if info and info.source not in ("npm", "none"):
         text += f" ({info.source})"
     return text
+
+
+def _upgrade(
+    name: str, fix: str | None, latest: str | None, info: PackageInfo | None, page: str | None
+) -> str:
+    """One library's line in Fix, ending with where to get it. The fixed version and the latest
+    are both named, as the fix is often in the release line already in use."""
+    newest = f"{latest}{' or later' if info and info.at_least else ''}" if latest else ""
+    if info and info.successor:
+        after = f" (latest {info.successor_latest})" if info.successor_latest else ""
+        line = f"move to {info.successor}{after}"
+    elif info and info.deprecated:
+        fixed = f", known vulnerabilities fixed in {fix}" if fix else ""
+        line = f"move to a maintained alternative (deprecated{fixed})"
+    elif fix:
+        line = f"upgrade to {fix} or later" + (f" (latest {newest})" if newest else "")
+    elif newest:
+        line = f"plan an upgrade to {newest}"
+    else:
+        line = "move to a supported release"
+    return f"{name}: {line}" + (f": {page}" if page else "")
 
 
 def _latest_label(info: PackageInfo | None) -> str:

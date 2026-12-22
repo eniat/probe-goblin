@@ -1,7 +1,8 @@
 # Where JSGoblin gets a library's latest release when the npm registry's latest tag is not the
-# project's own. Every other library uses npm: its latest tag, or the highest stable release
-# when that tag points at a pre-release. npm and GitHub are read live at each scan, so new
-# releases show without a change here. Keyed by the npm name ProbeGoblin uses for the library.
+# project's own, and where Fix sends people to download it. Every other library uses npm: its
+# latest tag, or the highest stable release when that tag points at a pre-release. npm and GitHub
+# are read live at each scan, so new releases show without a change here. Keyed by the npm name
+# ProbeGoblin uses for the library.
 #
 #   npm        read this npm package instead (the project was renamed)
 #   github     owner/repo: its newest release, else its highest version tag
@@ -10,6 +11,8 @@
 #   successor  npm package that replaced this one; its latest is shown as the upgrade
 #   none       no public release list: latest stays unknown
 #   note       one line on why, shown with the latest version
+#   download   the project's own download page, linked in Fix instead of the source above. On its
+#              own it changes nothing else: latest still comes from npm
 
 # Not the official project on npm, or not on npm at all
 
@@ -43,6 +46,7 @@ note = "Ext JS is published as @sencha/ext"
 
 ["ckeditor"]
 npm = "ckeditor4"
+download = "https://ckeditor.com/ckeditor-4/download/"
 note = "CKEditor 4 moved to the ckeditor4 package"
 
 ["xlsx"]
@@ -81,3 +85,50 @@ note = "Twemoji is maintained as @twemoji/api since Twitter stopped"
 
 ["plyr"]
 successor = "video.js"
+
+# Official download pages (each loaded on 2026-12-22). Latest comes from npm for all of these.
+
+["jquery"]
+download = "https://jquery.com/download/"
+
+["jquery-ui"]
+download = "https://jqueryui.com/download/"
+
+["bootstrap"]
+download = "https://getbootstrap.com/docs/versions/"
+
+["angular"]
+download = "https://angularjs.org/"
+
+["vue"]
+download = "https://vuejs.org/guide/quick-start.html"
+
+["react"]
+download = "https://react.dev/versions"
+
+["moment"]
+download = "https://momentjs.com/"
+
+["lodash"]
+download = "https://lodash.com/"
+
+["dompurify"]
+download = "https://github.com/cure53/DOMPurify/releases"
+
+["select2"]
+download = "https://select2.org/getting-started/installation/"
+
+["datatables.net"]
+download = "https://datatables.net/download/"
+
+["chart.js"]
+download = "https://www.chartjs.org/docs/latest/getting-started/installation.html"
+
+["tinymce"]
+download = "https://www.tiny.cloud/get-tiny/"
+
+["ckeditor4"]
+download = "https://ckeditor.com/ckeditor-4/download/"
+
+["ckeditor5"]
+download = "https://ckeditor.com/ckeditor-5/download/"

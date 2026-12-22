@@ -539,7 +539,8 @@ details.finding dt {{ color: #8a958c; }}
 details.finding dd {{ margin: 0; min-width: 0; }}
 pre {{ margin: 0; white-space: pre-wrap; word-break: break-word;
   font: 12.5px/1.45 ui-monospace, Menlo, Consolas, monospace; }}
-.why {{ white-space: pre-wrap; }}
+.why {{ white-space: pre-wrap; overflow-x: auto; }}
+.why a {{ white-space: nowrap; }}
 .url {{ word-break: break-all; }}
 .cmd {{ display: flex; gap: 8px; align-items: flex-start; background: #0c100d;
   border: 1px solid #222b24; border-radius: 6px; padding: 6px 8px; margin-bottom: 4px; }}

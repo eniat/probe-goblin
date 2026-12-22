@@ -1,24 +1,29 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import threading
 
 import httpx
 import pytest
 import respx
+from rich.console import Console
 
 from probegoblin.core import browser, jsruntime
 from probegoblin.core.browser import BrowserData, BrowserPage, FrameResult, Script, to_set_cookie
 from probegoblin.core.config import Settings
 from probegoblin.core.context import Technology
-from probegoblin.core.models import Status, TargetResult
+from probegoblin.core.models import Finding, ModuleResult, Status, TargetResult
 from probegoblin.core.update import OWN_FILES, Updater
+from probegoblin.intelligence.latest import download_page
+from probegoblin.intelligence.npm_registry import PackageInfo
 from probegoblin.modules import _retire
 from probegoblin.modules.clickjack import ClickjackGoblin
-from probegoblin.modules.javascript import JSGoblin
+from probegoblin.modules.javascript import JSGoblin, _upgrade
 from probegoblin.modules.technology import TechnologyGoblin
-from probegoblin.output import export
+from probegoblin.output import estate, export
+from probegoblin.output.terminal import Renderer
 from tests.conftest import FIXTURES, RELOADED, TARGET, fast_settings, make_ctx, make_page, run
 
 INTEL = FIXTURES / "intel"
@@ -360,9 +365,8 @@ def test_outdated_libraries_are_one_finding_at_the_worst_level():
     ]
     assert "CVE-2020-11022" in found.observed
     assert found.remediation.splitlines() == [
-        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0), "
-        "see https://www.npmjs.com/package/jquery",
-        "Lodash: plan an upgrade to 4.17.21, see https://www.npmjs.com/package/lodash",
+        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0): https://jquery.com/download/",
+        "Lodash: plan an upgrade to 4.17.21: https://lodash.com/",
     ]
     assert not [f for f in result.findings if " is outdated" in f.title]
     # The same libraries as a Markdown table, for pasting into a report.
@@ -967,8 +971,8 @@ def test_replaced_package_says_what_replaced_it():
         finding.observed
     )
     assert finding.remediation == (
-        "Fancybox: move to @fancyapps/ui (latest 6.1.15), "
-        "see https://www.npmjs.com/package/@fancyapps/ui"
+        "Fancybox: move to @fancyapps/ui (latest 6.1.15): "
+        "https://www.npmjs.com/package/@fancyapps/ui"
     )
     assert "npmjs.com" not in finding.markdown
     assert "| Fancybox | 3.5.7 | Replaced by @fancyapps/ui 6.1.15 |" in finding.markdown
@@ -1186,9 +1190,9 @@ def test_fix_links_to_the_latest_release():
     ctx = script_ctx(f"{TARGET}js/bootbox.min.js", banner("bootbox-5.5.2.min.js"))
     finding = grouped(run(JSGoblin().run(ctx)))
     page = "https://www.npmjs.com/package/bootbox"
-    assert finding.remediation == f"Bootbox.js: plan an upgrade to 6.0.4, see {page}"
+    assert finding.remediation == f"Bootbox.js: plan an upgrade to 6.0.4: {page}"
     rows = dict(export._rows(finding, ["remediation"], lambda text: text))
-    assert f'see <a href="{page}" rel="noreferrer">{page}</a></div>' in rows["Fix"]
+    assert f'6.0.4: <a href="{page}" rel="noreferrer">{page}</a></div>' in rows["Fix"]
 
 
 def test_links_in_fix_cannot_carry_markup():
@@ -1196,3 +1200,157 @@ def test_links_in_fix_cannot_carry_markup():
     linked = export._linked(text)
     assert linked.count("<a href=") == 1 and "<script" not in linked
     assert '<a href="https://a.example/" rel="noreferrer">' in linked
+
+
+# Fix: one line per library, ending with where to get the latest release
+
+NPM = "https://www.npmjs.com/package"
+
+
+@pytest.mark.parametrize(
+    ("name", "npm", "fix", "info", "line"),
+    [
+        (  # its own download page; the fix is in an older major line, so both are named
+            "Bootstrap",
+            "bootstrap",
+            "3.4.2",
+            PackageInfo("5.3.9", "2026-11-11", None),
+            "upgrade to 3.4.2 or later (latest 5.3.9): https://getbootstrap.com/docs/versions/",
+        ),
+        (  # GitHub, latest from a release
+            "WOW",
+            "wowjs",
+            None,
+            PackageInfo("1.3.0", "2016-10-04", None, source="GitHub matthieua/WOW"),
+            "plan an upgrade to 1.3.0: https://github.com/matthieua/WOW/releases",
+        ),
+        (  # GitHub, latest from a tag: the releases page would be empty
+            "MooTools",
+            "mootools",
+            None,
+            PackageInfo("1.6.0", None, None, source="GitHub mootools/mootools-core"),
+            "plan an upgrade to 1.6.0: https://github.com/mootools/mootools-core/tags",
+        ),
+        (  # a url source
+            "SheetJS",
+            "xlsx",
+            "0.20.2",
+            PackageInfo("0.20.3", None, None, source="https://cdn.sheetjs.com/", at_least=True),
+            "upgrade to 0.20.2 or later (latest 0.20.3 or later): https://cdn.sheetjs.com/",
+        ),
+        (  # npm, the exact package
+            "Clipboard.js",
+            "clipboard",
+            None,
+            PackageInfo("2.0.11", "2022-05-04", None),
+            f"plan an upgrade to 2.0.11: {NPM}/clipboard",
+        ),
+        (  # replaced: the successor
+            "Popper",
+            "popper.js",
+            None,
+            PackageInfo(
+                "1.16.1", None, None, successor="@popperjs/core", successor_latest="2.11.8"
+            ),
+            f"move to @popperjs/core (latest 2.11.8): {NPM}/@popperjs/core",
+        ),
+        (  # deprecated with nothing to replace it: no link, even with a download page
+            "AngularJS",
+            "angular",
+            "1.8.0",
+            PackageInfo("1.8.3", "2022-04-07", None, deprecated="support has ended"),
+            "move to a maintained alternative (deprecated, known vulnerabilities fixed in 1.8.0)",
+        ),
+        (  # the latest version could not be read
+            "jQuery",
+            "jquery",
+            "3.5.0",
+            None,
+            "upgrade to 3.5.0 or later: https://jquery.com/download/",
+        ),
+    ],
+)
+def test_upgrade_line_for_each_kind_of_link(name, npm, fix, info, line):
+    latest = info.latest if info else None
+    assert _upgrade(name, fix, latest, info, download_page(npm, info)) == f"{name}: {line}"
+
+
+@respx.mock
+def test_single_library_findings_end_with_the_link_too():
+    intel_routes()
+    page = BrowserPage(
+        url=TARGET,
+        final_url=TARGET,
+        runtime={
+            "jQuery": {"version": "1.12.4", "expression": "jQuery.fn.jquery"},
+        },
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    ctx.browser = BrowserData(pages=[page])  # no second look: stays its own MANUAL CHECK
+    result = run(JSGoblin().run(ctx))
+    found = next(f for f in result.findings if f.title == "jQuery 1.12.4 has known vulnerabilities")
+    assert found.status == Status.MANUAL_CHECK
+    assert found.remediation == (
+        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0): https://jquery.com/download/"
+    )
+
+
+def fix_finding(*lines):
+    return Finding(
+        module="JSGoblin",
+        finding_id="JS-001",
+        title="Outdated JavaScript libraries",
+        status=Status.LOW,
+        affected_url=TARGET,
+        why_it_matters="Why.",
+        remediation="\n".join(lines),
+        reproduce=[f"curl -s {TARGET}"],
+    )
+
+
+@pytest.mark.parametrize("width", [40, 60, 80, 120])
+def test_a_link_in_fix_is_never_split_in_the_terminal_or_save(width):
+    links = [
+        "https://jquery.com/download/",
+        f"{NPM}/@materializecss/materialize",
+        "https://www.chartjs.org/docs/latest/getting-started/installation.html",
+    ]
+    finding = fix_finding(
+        *(f"Library {n}: plan an upgrade to 2.0: {u}" for n, u in enumerate(links))
+    )
+    shown = io.StringIO()
+    console = Console(file=shown, record=True, width=width, no_color=True, highlight=False)
+    Renderer(console)._finding(finding)
+    for text in (shown.getvalue(), console.export_text(clear=False)):
+        lines = text.splitlines()
+        for link in links:
+            assert any(link in line for line in lines), link
+        # Only a link too long for the column runs past the edge; the rest is laid out as before.
+        assert all(len(line) <= width for line in lines if not any(u in line for u in links))
+        assert "Reproduce" in text and "\ue000" not in text
+
+
+def test_a_link_in_fix_is_never_split_with_several_targets():
+    link = f"{NPM}/@materializecss/materialize"
+    results = [
+        TargetResult(
+            target=f"https://{name}.example/",
+            host=f"{name}.example",
+            modules=[
+                ModuleResult(
+                    module="JSGoblin",
+                    findings=[fix_finding(f"Materialize: {name}: {link}")],  # differs per target
+                )
+            ],
+        )
+        for name in ("a", "b")
+    ]
+    console = Console(file=io.StringIO(), record=True, width=60, highlight=False)
+    renderer = Renderer(console)
+    for group in estate.prepare(results)[0]:
+        renderer._group(group, ["a", "b"], 2)
+    assert sum(link in line for line in console.export_text().splitlines()) == 2
+
+
+def test_a_link_in_fix_does_not_wrap_in_html():
+    assert ".why a {{ white-space: nowrap; }}" in export.TEMPLATE

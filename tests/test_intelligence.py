@@ -316,8 +316,10 @@ def test_latest_sources_entries_are_well_formed():
 
     kinds = {"npm", "github", "at_least", "successor", "none"}
     for package, entry in latest.sources().items():
-        assert len(kinds & set(entry)) == 1, package
-        assert set(entry) <= kinds | {"note", "url", "checked"}, package
+        # One place latest comes from, or a download page alone (latest then comes from npm).
+        assert len(kinds & set(entry)) == (0 if set(entry) == {"download"} else 1), package
+        assert set(entry) <= kinds | {"note", "url", "checked", "download"}, package
+        assert entry.get("download", "https://").startswith("https://"), package
         if "github" in entry:
             assert entry["github"].count("/") == 1, package
         if "at_least" in entry:
@@ -402,17 +404,47 @@ def test_github_tag_pages_stop_at_the_cap(client):
 @pytest.mark.parametrize(
     ("package", "page"),
     [
-        ("jquery", "https://www.npmjs.com/package/jquery"),
+        ("bootbox", "https://www.npmjs.com/package/bootbox"),
+        ("jquery", "https://jquery.com/download/"),  # its own download page
         ("@popperjs/core", "https://www.npmjs.com/package/@popperjs/core"),
         ("popper.js", "https://www.npmjs.com/package/@popperjs/core"),  # what replaced it
-        ("ckeditor", "https://www.npmjs.com/package/ckeditor4"),  # renamed
+        ("ckeditor", "https://ckeditor.com/ckeditor-4/download/"),  # before the renamed package
+        ("ExtJS", "https://www.npmjs.com/package/@sencha/ext"),  # renamed
         ("mootools", "https://github.com/mootools/mootools-core/tags"),
         ("xlsx", "https://cdn.sheetjs.com/"),
         ("pendo", None),
         (None, None),
     ],
 )
-def test_release_page(package, page):
+def test_download_page(package, page):
     from probegoblin.intelligence import latest
 
-    assert latest.release_page(package) == page
+    assert latest.download_page(package) == page
+
+
+def test_download_page_follows_what_the_lookup_found():
+    from probegoblin.intelligence import latest
+    from probegoblin.intelligence.npm_registry import PackageInfo
+
+    # A project that only tags has an empty releases page on GitHub.
+    released = PackageInfo("1.3.0", "2016-10-04", None, source="GitHub matthieua/WOW")
+    tagged = PackageInfo("1.3.0", None, None, source="GitHub matthieua/WOW")
+    assert latest.download_page("wowjs", released) == "https://github.com/matthieua/WOW/releases"
+    assert latest.download_page("wowjs", tagged) == "https://github.com/matthieua/WOW/tags"
+    # Deprecated with nothing to replace it: no link, even with a download page.
+    gone = PackageInfo("1.8.3", "2022-04-07", None, deprecated="support has ended")
+    assert latest.download_page("angular", gone) is None
+    assert latest.download_page("some-package", gone) is None
+    # Deprecated and replaced: the successor.
+    assert latest.download_page("popper.js", gone).endswith("/package/@popperjs/core")
+
+
+@respx.mock
+def test_a_download_key_does_not_change_where_latest_comes_from(client):
+    from probegoblin.intelligence import latest
+
+    respx.get("https://registry.npmjs.org/jquery").respond(json=load("npm_jquery.json"))
+    assert latest.sources()["jquery"] == {"download": "https://jquery.com/download/"}
+    found = run(latest.info(client, "jquery", "3.4.1"))
+    plain = run(npm_registry.info(client, "jquery", "3.4.1"))
+    assert found == plain and found.source == "npm" and found.latest

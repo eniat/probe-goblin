@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from rich.console import Console
+import re
+
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.table import Table as RichTable
 from rich.text import Text
 
@@ -64,6 +67,9 @@ GRADE_STYLE = {
     "F": "bold dark_red",
 }
 ALL_FIELDS = ("affected_url", *(attr for _, attr in estate.FIELDS))
+LINK = re.compile(r"https?://\S+")
+LABEL_WIDTH = 14  # a finding's label column with its padding
+STAND_IN = 0xE000  # private use characters, never in a finding
 COUNT_STYLE = {
     Status.CRITICAL: "bold dark_red",
     Status.HIGH: "bold red3",
@@ -88,6 +94,25 @@ def counts_text(counts: dict[Status, int], include_zero: bool = False) -> Text:
         word = PLURAL[status][0 if number == 1 else 1]
         text.append(f"{number} {word}", style=COUNT_STYLE[status] if number else "grey50")
     return text
+
+
+class _WholeLinks:
+    """Prints a layout with its stand-in characters replaced by the links they stand for."""
+
+    def __init__(self, layout: Padding, links: dict[str, str]) -> None:
+        self.layout = layout
+        self.links = links
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        for line in console.render_lines(self.layout, options):
+            for index, segment in enumerate(line):
+                mark = next((m for m in self.links if m in segment.text), None)
+                if mark:
+                    link = segment.text.split(mark)[0] + self.links[mark]
+                    line = [*line[:index], Segment(link, segment.style)]
+                    break
+            yield from line
+            yield Segment.line()
 
 
 class Renderer:
@@ -326,7 +351,29 @@ class Renderer:
         head.append(f"  {self.mask(finding.title)}", style="bold")
         self.console.print()
         self.console.print(Padding(head, (0, 0, 0, 2)))
-        self.console.print(Padding(self._grid(finding, ALL_FIELDS), (0, 0, 0, 4)))
+        self._details(finding, ALL_FIELDS, 4)
+
+    def _details(self, finding: Finding, attrs: list[str] | tuple[str, ...], indent: int) -> None:
+        """Print a finding's rows. A link in Fix too long for its column gets a line of its own
+        and runs past the edge, so it stays whole in the terminal and in --save."""
+        room = self.console.width - indent - LABEL_WIDTH
+        links: dict[str, str] = {}
+
+        def stand_in(match: re.Match) -> str:
+            if len(match[0]) <= room:
+                return match[0]
+            mark = chr(STAND_IN + len(links))
+            links[mark] = match[0]
+            return f"\n{mark}"
+
+        fix = self.mask(finding.remediation) if finding.remediation else ""
+        marked = LINK.sub(stand_in, fix)
+        if links:
+            finding = finding.model_copy(update={"remediation": marked})
+        grid = self._grid(finding, attrs)
+        if grid.row_count:
+            shown = Padding(grid, (0, 0, 0, indent))
+            self.console.print(_WholeLinks(shown, links) if links else shown, crop=not links)
 
     def _grid(self, finding: Finding, attrs: list[str] | tuple[str, ...]) -> RichTable:
         """The labelled detail rows of a finding, limited to the attributes given."""
@@ -506,9 +553,7 @@ class Renderer:
         self.console.print()
         self.console.print(Padding(head, (0, 0, 0, 2)))
         # What every target shows goes above the list; how to read and fix it goes below.
-        above = self._grid(first, [a for a in same if a in estate.ABOVE])
-        if above.row_count:
-            self.console.print(Padding(above, (0, 0, 0, 4)))
+        self._details(first, [a for a in same if a in estate.ABOVE], 4)
         for index, finding in group.instances:
             name = Text(names[index], style="bold green3")
             if finding.status != group.status:
@@ -516,12 +561,8 @@ class Renderer:
                 name.append("  ")
                 name.append(f" {own} ", style=own_style)
             self.console.print(Padding(name, (0, 0, 0, 4)))
-            self.console.print(
-                Padding(self._grid(finding, ["affected_url", *differ]), (0, 0, 0, 6))
-            )
-        below = self._grid(first, [a for a in same if a not in estate.ABOVE])
-        if below.row_count:
-            self.console.print(Padding(below, (0, 0, 0, 4)))
+            self._details(finding, ["affected_url", *differ], 6)
+        self._details(first, [a for a in same if a not in estate.ABOVE], 4)
 
     def _shared(self, shared: list[Shared], names: list[str]) -> None:
         if not shared:

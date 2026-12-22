@@ -422,12 +422,14 @@ KNOWN = {
     "cert_serialNumberLen": "Certificate",
     "cert_ocspRevoked": "Certificate",
     "TLS_session_ticket": "Forward secrecy",
+    "FS_KEMs": "Forward secrecy",
     "FS_TLS12_sig_algs": "Forward secrecy",
     "FS_TLS13_sig_algs": "Forward secrecy",
     "pre_128cipher": "Ciphers",
     "cookie_bigip_f5": "HTTP response",
     "ipv4_in_header": "HTTP response",
     "insecure_redirect": "HTTP response",
+    "HTTP_headerAge": "HTTP response",
 }
 
 
