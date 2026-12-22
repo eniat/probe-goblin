@@ -42,6 +42,14 @@ probegoblin scan https://example.com --login /portal/signin --proxy http://127.0
 probegoblin scan -f targets.txt --json results.json --html report.html
 ```
 
+```bash
+probegoblin scan https://example.com --urls burp-urls.txt --endpoints
+```
+
+```bash
+probegoblin scan https://example.com --testssl-json testssl-raw
+```
+
 ### Run through Burp
 
 1. In Burp, turn interception off (Proxy > Intercept), so requests are not held.
@@ -84,6 +92,34 @@ probegoblin scan -f targets.txt --login /portal/signin --login https://app2.exam
 
 - The page is then checked as a login page by every module (cookies, caching, clickjacking, remember me) and loaded first in the browser stage.
 
+### Pages from Burp or a list
+
+ProbeGoblin does not crawl. To have it check pages you already know about, give it a file with one URL per line, such as Burp's "Copy URLs in this host":
+
+```bash
+probegoblin scan https://example.com --urls burp-urls.txt --cookie "session=<value>"
+```
+
+- This is separate from `-f`, which lists targets. Every page is requested once with a GET, with `--cookie` and `--header` as normal, and the usual modules then check it. Login, account, password reset and API pages are recognised from their path and content and checked as such.
+- Only URLs with the target's scheme, host and port are used. Duplicates, images, fonts and CSS are left out, and so is anything with a word from `unsafe_url_words`. Pre-flight says how many URLs are used and why the rest are not.
+- Up to 30 pages per target (`max_urls`). JavaScript files in the list are scanned with the site's other scripts, under `max_js_files`.
+- Read the list first: a GET to a listed URL is sent as it is, with your session. Take out any that change something.
+
+### Endpoints found in JavaScript
+
+LeakGoblin lists the API endpoints it finds in JavaScript and HTML but does not request them. With `--endpoints` each one gets one GET, without a session, to see what it gives a visitor who is not logged in:
+
+```bash
+probegoblin scan https://example.com --endpoints
+```
+
+> **Some applications change data on a GET.** Use `--endpoints` only where that is acceptable, and never as a first step against a live system you know little about. Endpoints with a word such as apply, reset, send, create, update, cancel, approve, pay or run in their path are left alone, but a name does not always say what an endpoint does.
+
+- No cookie and no `Authorization` or `--header` value is sent, even when they are set for the rest of the scan. Redirects are not followed.
+- Left out, with the reason in the table: other hosts, paths with a placeholder (`{id}`, `:id`, `${...}`), the same endpoint with a trailing slash, `unsafe_url_words`, `endpoint_action_words`, and anything over 20 per target (`max_endpoints`).
+- A page ProbeGoblin already fetched without a session is read, not requested again.
+- Findings name the fields and count the records, never the values: see [LeakGoblin](goblins.md#leakgoblin---leaks).
+
 ### Reports
 
 ```bash
@@ -99,7 +135,7 @@ probegoblin scan -f targets.txt --save results.txt --json results.json --html re
     - Copy next to each reproduce command copies it to the clipboard.
     - Every table has a Copy as Markdown button, and findings that list several items (such as Outdated JavaScript libraries) have a Markdown row with a ready-made report table.
     - With several targets it opens on **By finding** (overview grid, each finding once with its targets, shared infrastructure). **By target** switches to one section per target. The level, target, module and search filters work in both.
-- `--json`: for scripts and other tools. Top level: `tool`, `version`, `schema`, `generated`, `targets`. Each target has its summary, `counts` per level and `modules`, each with `findings` and `tables`. Each finding has `finding_id`, `title`, `status`, `affected_url`, `observed`, `why_it_matters`, `remediation`, `reproduce`, `manual_steps` and `references`.
+- `--json`: for scripts and other tools. Top level: `tool`, `version`, `schema`, `generated`, `targets`. Each target has its summary, `counts` per level and `modules`, each with `findings` and `tables`. Each finding has `finding_id`, `title`, `status`, `affected_url`, `observed`, `why_it_matters`, `remediation`, `reproduce`, `manual_steps`, `references` and `markdown` (a table ready to paste into a report, or null when the finding has none).
 - Cookie and header values given with `--cookie` and `--header` are shown as `<masked>` in all three.
 
 ### Several targets
@@ -119,15 +155,18 @@ probegoblin scan -f targets.txt
 ### Options
 
 - `-f, --file`: one URL per line; blank lines and `#` comments ignored; targets run one after another.
-- Module flags (`--tech`, `--headers`, `--cookies`, `--clickjack`, `--cache`, `--compression`, `--cors`, `--redirects`, `--host`, `--disclosure`, `--robots`, `--api`, `--leaks`, `--javascript`, `--methods`, `--tls`, `--direct-ip`, `--waf`): run only those. No flags runs everything.
+- Module flags (`--tech`, `--headers`, `--cookies`, `--clickjack`, `--cache`, `--compression`, `--cors`, `--redirects`, `--host`, `--disclosure`, `--robots`, `--api`, `--leaks`, `--javascript`, `--methods`, `--direct-ip`, `--grade`, `--tls`, `--waf`): run only those. No flags runs everything.
 - `--skip`: comma-separated flags or names, for example `waf,tls`.
 - `--ip`: connect to this IP, keep the hostname for Host and SNI. Works for an unresolvable hostname. Single target only, so not with `-f`.
-- `--cookie`, `--header`: sent on every request to the target and in the browser (target host only). Masked as `<masked>` in all output.
+- `--cookie`, `--header`: sent on every request to the target (except the `--endpoints` ones) and in the browser (target host only). Masked as `<masked>` in all output.
 - `--rate`, `--concurrency`, `--max-requests`: defaults 3 per second, 3, 300 per target.
 - `--save <file>`: the same output as plain text. If the file exists you are asked before it is overwritten; with `--yes` a timestamped name is used instead.
 - `--json <file>`: every finding (OK and NOT ASSESSED included), table and target summary as JSON, one file for the whole run, with `schema` and `version` fields. Secrets are masked as in the terminal.
 - `--html <file>`: one self-contained HTML report for the whole run, in the terminal's colours. Filters by level, target, module and text, OK hidden by default, collapsible findings and a copy button on each reproduce command. No external scripts, fonts or styles, so it opens offline. Existing files are handled as for `--save`.
 - `--login <path or URL>`: a login page with an unusual path, repeatable. Always fetched and treated as a login page (cookies, cache, clickjacking, remember me, browser stage first). A path applies to every target, a full URL only to its own host.
+- `--urls <file>`: also check these pages, one URL per line. Only those on the target's scheme, host and port, up to `max_urls` (30). See Pages from Burp or a list.
+- `--endpoints`: request the endpoints found in JavaScript and HTML, one GET each without a session, up to `max_endpoints` (20). Off by default, as some applications change data on a GET. Needs LeakGoblin.
+- `--testssl-json <folder>`: keep testssl's raw JSON, one file per target (`<host>_<port>.json`), including what it had written when it timed out or was interrupted. The folder is created if needed and an earlier file is never overwritten. Needs TLSGoblin.
 - `--proxy <url>`: send ProbeGoblin's own requests, the Chromium browser stage, wafw00f and whatweb through a proxy such as Burp, so the traffic shows in its history. testssl never uses it (the proxy would answer the TLS handshakes), nor do lookups to OSV, npm and NVD. Not with `--ip`: set a hostname resolution override in the proxy instead. Checked for a listener at pre-flight; turn interception off before the run.
 - `--request-log <file>`: one line per Python request (UTC time, method, URL, status, module).
 - `--yes`: no prompts. If the target keeps blocking (5 consecutive 429 or 503, or unexpected 403), the scan stops and affected modules report `Not assessed`.
@@ -140,6 +179,7 @@ probegoblin scan -f targets.txt
 
 - `probegoblin modules`: each Goblin, its flag, what it checks and whether it can run here.
 - `probegoblin doctor`: tools, Chromium, data dates, API keys.
+- Pre-flight says so when the RetireJS or webappanalyzer data is more than 30 days old.
 - `probegoblin update`: refreshes the RetireJS repository, the webappanalyzer fingerprints and ProbeGoblin's data files into `~/.local/share/probegoblin`. Each file is validated before it replaces the old copy; on any failure the previous or bundled copy stays in use.
 - `probegoblin setup`: downloads Chromium for Playwright.
 
@@ -150,9 +190,12 @@ probegoblin scan -f targets.txt
 - GradeGoblin sends one `GET` of the landing page with `Origin: https://probegoblin-grade.invalid`, to score CORS the way the Observatory does.
 - Redirects to other hosts are recorded, never followed. The hostname is never changed (no `www.` added or removed).
 - URLs that look like actions (logout, signout, delete, remove, unsubscribe) are never requested, and are listed at the end.
-- No crawling. Roughly 40 to 230 requests per target; the pre-flight panel shows the estimate before anything is sent.
+- No crawling. Roughly 40 to 240 requests per target, up to 50 more with `--urls` and `--endpoints`; the pre-flight panel shows the estimate before anything is sent, and says when it is over the request cap.
+- One malformed URL, `/%c0`, to see whether the error page shows debug output.
+- `--endpoints` requests carry no cookie or credential header.
 - Browser: Chromium loads the landing page and up to three login, account or password reset pages, then frame-tests them, up to 8 page loads. JSGoblin's second look loads the pages with runtime detections again in a fresh browser, up to 4 more. No clicks, typing, scrolling or form submission. Third-party resources load as they would for a visitor.
-- External tools run one at a time after the HTTP modules, with time limits (testssl 15 minutes, wafw00f 2 minutes, whatweb 1 minute).
+- External tools run one at a time after the HTTP modules, with time limits (testssl 15 minutes, wafw00f 2 minutes, whatweb 1 minute, retire 1 minute).
+- retire, when installed, scans copies of scripts already collected and sends the target nothing. It downloads its own data from GitHub.
 - wafw00f sends its own test requests with attack-style strings in query parameters (XSS, SQLi and path traversal patterns) to provoke a WAF. Skip it with `--skip waf` where that is not acceptable.
 - testssl.sh runs with its default checks, which make many TLS handshakes.
 - Lookups to other hosts: OSV, npm registry, endoflife.date, FIRST EPSS, CISA KEV, and NVD, GitHub or Snyk only when their keys are set. The target is never sent to them; only package names, versions and CVE IDs.
@@ -189,7 +232,7 @@ Environment variables only; never written to output or files.
 ## Configuration
 
 - Defaults: `config/probegoblin.toml` in this repository. Copy it to `~/.config/probegoblin/probegoblin.toml` to change them, or pass `--config <file>`.
-- Covers rate, concurrency, request cap, timeouts, size limits, JS file limit, tool time limits, User-Agent (default `ProbeGoblin/<version>`, following the installed version unless `user_agent` is set), extra headers, known paths, disclosure paths, the never-request word list and the browser page limit.
+- Covers rate, concurrency, request cap, timeouts, size limits, JS file limit, `--urls` and `--endpoints` limits, tool time limits, User-Agent (default `ProbeGoblin/<version>`, following the installed version unless `user_agent` is set), extra headers, known paths, disclosure paths, the never-request word list, the endpoint action words and the browser page limit.
 - CLI options override the file.
 - `PROBEGOBLIN_CHROMIUM=/path/to/chrome` uses a specific Chromium instead of Playwright's.
 

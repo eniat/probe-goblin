@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -29,6 +29,8 @@ from probegoblin.core.engine import Engine, Step
 from probegoblin.core.external import INSTALL_HINTS, find_tool, tool_version
 from probegoblin.core.preflight import plan_target, read_targets_file, validate_ip
 from probegoblin.core.registry import Goblin, discover
+from probegoblin.core.update import OWN_FILES
+from probegoblin.core.urllist import pick_urls
 from probegoblin.output import export
 from probegoblin.output.terminal import Renderer
 
@@ -138,6 +140,17 @@ def scan(
     login: list[str] = typer.Option(
         None, "--login", help="Login page path or URL, if not a usual one. Repeatable."
     ),
+    urls: Path | None = typer.Option(
+        None, "--urls", help="File of URLs to check too, e.g. Burp's Copy URLs in this host."
+    ),
+    endpoints: bool = typer.Option(
+        False,
+        "--endpoints",
+        help="Request endpoints found in JavaScript, without the session. GET only.",
+    ),
+    testssl_json: Path | None = typer.Option(
+        None, "--testssl-json", help="Keep testssl's raw JSON in this folder."
+    ),
     proxy: str | None = typer.Option(
         None, "--proxy", help="Send traffic through this proxy, e.g. http://127.0.0.1:8080"
     ),
@@ -174,6 +187,13 @@ def scan(
         fail(str(exc))
     apply_options(settings, ip, cookie, header, rate, concurrency, max_requests, yes, verbose)
     settings.login = [check_login(value) for value in login or []]
+    settings.endpoints = endpoints
+    if urls is not None:
+        if not urls.is_file():
+            fail(f"--urls file not found: {urls}")
+        settings.url_list = read_targets_file(urls)
+        if not settings.url_list:
+            fail(f"--urls file has no URLs: {urls}")
     if proxy:
         if ip:
             fail(
@@ -184,6 +204,13 @@ def scan(
         settings.proxy = check_proxy(proxy)
 
     goblins, user_skipped = select_goblins(discover(), flags, skip)
+    selected = {g.flag for g in goblins}
+    if endpoints and "leaks" not in selected:
+        fail("--endpoints needs LeakGoblin: add --leaks, or take it out of --skip")
+    if testssl_json is not None:
+        if "tls" not in selected:
+            fail("--testssl-json needs TLSGoblin: add --tls, or take it out of --skip")
+        settings.testssl_json = check_folder(testssl_json)
     console = Console(record=True, no_color=no_color, highlight=False)
     renderer = Renderer(console, verbose=verbose, secrets=settings.secret_values())
     save_path = choose_save_path(save, yes) if save else None
@@ -194,7 +221,9 @@ def scan(
     plans = asyncio.run(_plan(raw_targets, settings.pinned_ip, bool(settings.proxy)))
     unavailable = [(g, r) for g in goblins if (r := g.unavailable_reason())]
     run = [g for g in goblins if not g.unavailable_reason()]
-    estimate = estimate_requests(settings) + sum(g.estimate_requests(settings) for g in run)
+    listed = {p.url: pick_urls(settings, p.url) for p in plans if settings.url_list and p.url}
+    most = max((len(pick.pages) for pick in listed.values()), default=0)
+    estimate = estimate_requests(settings, most) + sum(g.estimate_requests(settings) for g in run)
     loads, browser_note = 0, None
     if any(g.uses_browser for g in run):
         browser_note = browser.unavailable_reason()
@@ -215,7 +244,9 @@ def scan(
         settings.max_requests,
         loads,
         browser_note,
-        extras=run_extras(settings),
+        extras=run_extras(settings)
+        + [("URL list", f"{url}: {pick.summary()}") for url, pick in listed.items()]
+        + ([("Data", note)] if (note := old_data()) else []),
     )
     if settings.proxy:
         problem = proxy_problem(settings.proxy)
@@ -290,6 +321,14 @@ def check_login(value: str) -> str:
         return value
     fail(f"--login must be a path starting with / or a full http(s) URL, got {value!r}")
     return value
+
+
+def check_folder(folder: Path) -> Path:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        fail(f"--testssl-json: cannot use {folder} as a folder ({exc.strerror or exc})")
+    return folder
 
 
 def check_proxy(value: str) -> str:
@@ -415,6 +454,16 @@ def run_extras(settings: Settings) -> list[tuple[str, str]]:
     extras = []
     if settings.login:
         extras.append(("Login pages", ", ".join(settings.login)))
+    if settings.endpoints:
+        extras.append(
+            (
+                "Endpoints",
+                f"up to {settings.max_endpoints} found in JavaScript and HTML get one GET each, "
+                "without the session. Some applications change data on a GET.",
+            )
+        )
+    if settings.testssl_json:
+        extras.append(("testssl JSON", f"kept in {settings.testssl_json}"))
     if settings.proxy:
         extras.append(
             (
@@ -424,6 +473,21 @@ def run_extras(settings: Settings) -> list[tuple[str, str]]:
             )
         )
     return extras
+
+
+def old_data(today: date | None = None) -> str | None:
+    """A line for pre-flight when the fingerprint data is old enough to miss new rules."""
+    today = today or date.today()
+    ages = []
+    for label, base in data_folders():
+        stamp = base / "RETRIEVED"
+        try:
+            when = date.fromisoformat(stamp.read_text("utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        if (today - when).days > MAX_DATA_AGE:
+            ages.append(f"{label} is {(today - when).days} days old")
+    return f"{', '.join(ages)}. Run probegoblin update." if ages else None
 
 
 async def _plan(raw_targets: list[str], pinned_ip: str | None, proxied: bool = False):
@@ -596,6 +660,7 @@ VERSION_PATTERNS = {
     "testssl": r"testssl(?:\.sh)?\s+v?(\d[\w.~+-]*)",
     "wafw00f": r"WAFW00F you have is\s+\S*?v(\d[\w.]*)",
     "whatweb": r"WhatWeb version\s+(\d[\w.]*)",
+    "retire": r"^v?(\d[\w.-]*)",
 }
 
 
@@ -610,22 +675,28 @@ def tool_version_text(tool: str, text: str | None) -> str:
     return f"unknown (could not read version: {first})"
 
 
-def data_dates() -> list[str]:
+MAX_DATA_AGE = 30  # days
+
+
+def data_folders() -> list[tuple[str, Path]]:
     from probegoblin.core import datafiles
     from probegoblin.modules import _fingerprints
 
-    lines = []
-    for label, base in (
+    return [
         ("webappanalyzer", _fingerprints.data_dir()),
         ("RetireJS", datafiles.path("retirejs/jsrepository.json").parent),
-    ):
+    ]
+
+
+def data_dates() -> list[str]:
+    from probegoblin.core import datafiles
+
+    lines = []
+    for label, base in data_folders():
         stamp = base / "RETRIEVED"
         when = stamp.read_text("utf-8").strip() if stamp.is_file() else "unknown"
         lines.append(f"{label}: {when}")
-    own = ", ".join(
-        f"{name} ({datafiles.origin(name)})"
-        for name in ("js_runtime.yaml", "path_packs.toml", "favicons.toml", "cdn_ranges.toml")
-    )
+    own = ", ".join(f"{name} ({datafiles.origin(name)})" for name in OWN_FILES)
     lines.append(f"ProbeGoblin data: {own}")
     return lines
 
@@ -637,8 +708,8 @@ def doctor() -> None:
     table = Table(header_style="bold green3", border_style="grey42")
     for column in ("Component", "Found", "Version", "Install"):
         table.add_column(column, overflow="fold")
-    checks = {"testssl": ("--version",), "wafw00f": ("--version",), "whatweb": ("--version",)}
-    for tool, args in checks.items():
+    args = ("--version",)
+    for tool in ("testssl", "wafw00f", "whatweb", "retire"):
         path = find_tool(tool)
         version = tool_version_text(tool, asyncio.run(tool_version(tool, args))) if path else None
         table.add_row(

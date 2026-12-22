@@ -360,8 +360,9 @@ def test_outdated_libraries_are_one_finding_at_the_worst_level():
     ]
     assert "CVE-2020-11022" in found.observed
     assert found.remediation.splitlines() == [
-        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0)",
-        "Lodash: plan an upgrade to 4.17.21",
+        "jQuery: upgrade to 3.5.0 or later (latest 4.1.0), "
+        "see https://www.npmjs.com/package/jquery",
+        "Lodash: plan an upgrade to 4.17.21, see https://www.npmjs.com/package/lodash",
     ]
     assert not [f for f in result.findings if " is outdated" in f.title]
     # The same libraries as a Markdown table, for pasting into a report.
@@ -853,9 +854,10 @@ def script_ctx(url, body):
 @respx.mock
 def test_wappalyzer_url_version_is_assessed_when_the_file_holds_it():
     no_advisories()
+    # The version is in the code, not in a banner the file banner check would read first.
     ctx = script_ctx(
         f"{TARGET}js/imagesloaded.min.js?ver=4.1.4",
-        "/*! imagesLoaded PACKAGED v4.1.4 */\n!function(){var a=1}();",
+        '!function(){var name="imagesLoaded",version="4.1.4"}();',
     )
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "imagesLoaded"][0]
@@ -865,7 +867,7 @@ def test_wappalyzer_url_version_is_assessed_when_the_file_holds_it():
         finding.observed
     )
     assert "version unconfirmed" not in finding.observed
-    assert any(r.endswith("| grep -oF 'imagesLoaded PACKAGED v4.1.4'") for r in finding.reproduce)
+    assert any("| grep -oF" in r and "4.1.4" in r for r in finding.reproduce)
     assert "| imagesLoaded | 4.1.4 | 5.0.0 | None known |" in finding.markdown
 
 
@@ -875,7 +877,7 @@ def test_wappalyzer_url_version_the_file_contradicts_is_dropped():
     # WordPress themes often put their own version in ?ver=
     ctx = script_ctx(
         f"{TARGET}js/imagesloaded.min.js?ver=6.4.2",
-        "/*! imagesLoaded PACKAGED v4.1.4 */\n!function(){var a=1}();",
+        "!function(){var a=1}();",
     )
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "imagesLoaded"][0]
@@ -964,5 +966,233 @@ def test_replaced_package_says_what_replaced_it():
     assert "Fancybox 3.5.7 in / (latest 3.5.7, replaced by @fancyapps/ui 6.1.15" in (
         finding.observed
     )
-    assert "Fancybox: move to @fancyapps/ui (latest 6.1.15)" in finding.remediation
+    assert finding.remediation == (
+        "Fancybox: move to @fancyapps/ui (latest 6.1.15), "
+        "see https://www.npmjs.com/package/@fancyapps/ui"
+    )
+    assert "npmjs.com" not in finding.markdown
     assert "| Fancybox | 3.5.7 | Replaced by @fancyapps/ui 6.1.15 |" in finding.markdown
+
+
+# File banners, libraries without a version, retire.js, xhr and css fingerprints
+
+BANNERS = FIXTURES / "js" / "banners"
+
+
+def banner(name):
+    return (BANNERS / name).read_text("utf-8")
+
+
+def library_rows(result):
+    table = next(t for t in result.tables if t.title == "JavaScript libraries")
+    return {r[0]: r for r in table.rows}
+
+
+@respx.mock
+def test_bootbox_is_versioned_from_its_banner():
+    """Wappalyzer names Bootbox.js from the URL without a version; 0.1.3 then dropped it."""
+    no_advisories("6.0.4")
+    ctx = script_ctx(f"{TARGET}js/bootbox.min.js", banner("bootbox-5.5.2.min.js"))
+    result = run(JSGoblin().run(ctx))
+    row = library_rows(result)["Bootbox.js"]
+    assert row[1:3] == ["5.5.2", "file banner"] and "Unconfirmed" not in row[6]
+    finding = grouped(result)
+    assert "Bootbox.js 5.5.2 in /js/bootbox.min.js (latest 6.0.4" in finding.observed
+    assert finding.reproduce[0].endswith("| grep -oF '* bootbox.js 5.5.2'")
+
+
+@respx.mock
+def test_a_library_without_a_version_is_listed_as_unknown():
+    no_advisories()
+    ctx = script_ctx(f"{TARGET}js/bootbox.min.js", "!function(){}();")
+    result = run(JSGoblin().run(ctx))
+    assert library_rows(result)["Bootbox.js"][1] == "Unknown"
+    unknown = next(f for f in result.findings if f.title == "Bootbox.js: version unknown")
+    assert unknown.affected_url == f"{TARGET}js/bootbox.min.js"
+    # slick's minified file states no version, so none is guessed.
+    ctx = script_ctx(f"{TARGET}js/slick.min.js", banner("slick-1.8.1.min.js"))
+    assert "Slick: version unknown" in titles(run(JSGoblin().run(ctx)), Status.OBSERVATION)
+
+
+@respx.mock
+def test_only_libraries_seen_on_the_site_are_listed():
+    no_advisories()
+    ctx = script_ctx(f"{TARGET}js/app.js", "var a = 1;")
+    ctx.results["TechnologyGoblin"] = JSGoblin().result()
+    ctx.tech = [
+        Technology("OWL Carousel", None, ["JavaScript libraries"], ["script URL"]),
+        Technology("jQuery", None, ["JavaScript libraries"], ["implied by OWL Carousel"]),
+        Technology("Tailwind CSS", None, ["UI frameworks"], ["HTML"]),
+        Technology("Nginx", "1.2.3", ["Web servers"], ["Server header"]),
+    ]
+    assert set(library_rows(run(JSGoblin().run(ctx)))) == {"Owl Carousel"}
+
+
+@respx.mock
+def test_runtime_version_beats_a_banner():
+    intel_routes()
+    ctx = script_ctx(f"{TARGET}js/x.js", "/*! jQuery JavaScript Library v9.9.9 */\nvar x = 1;")
+    ctx.browser = browser_data()
+    RELOADED.append(browser_data())
+    assert library_rows(run(JSGoblin().run(ctx)))["jQuery"][1] == "1.12.4"
+
+
+@respx.mock
+def test_lodash_banner_is_neither_underscore_nor_lodash_1_8_3():
+    no_advisories()
+    ctx = script_ctx(f"{TARGET}js/lodash.min.js", banner("lodash-4.17.15.min.js"))
+    result = run(JSGoblin().run(ctx))
+    rows = library_rows(result)
+    assert rows["Lodash"][1] == "Unknown" and "Underscore.js" not in rows
+    assert "1.8.3" not in str([f.observed for f in result.findings])
+
+
+@respx.mock
+def test_a_banner_without_a_mapping_is_listed_not_looked_up():
+    no_advisories()
+    code = (
+        "/*! Fizzbuzz Slider v2.0.1 */a();/*! Owl Carousel v2.3.4 */b();"
+        "/*! Autoplay Plugin v2.3.4 */c();"
+    )
+    result = run(JSGoblin().run(script_ctx(f"{TARGET}js/bundle.js", code)))
+    finding = next(f for f in result.findings if f.title == "Library versions not looked up")
+    # The plugin is part of Owl Carousel: same file, same version.
+    assert finding.observed.endswith(": Fizzbuzz Slider 2.0.1")
+    assert set(library_rows(result)) == {"Fizzbuzz Slider", "Owl Carousel"}
+
+
+@respx.mock
+def test_a_banner_that_changed_is_unconfirmed():
+    no_advisories("6.0.4")
+    url = f"{TARGET}js/bootbox.min.js"
+    ctx = script_ctx(url, banner("bootbox-5.5.2.min.js"))
+    respx.get(url).respond(200, text=banner("bootbox-4.4.0.js"))
+    row = library_rows(run(JSGoblin().run(ctx)))["Bootbox.js"]
+    assert row[1] == "5.5.2" and "Unconfirmed" in row[6]
+
+
+def test_retire_report_is_read():
+    text = (FIXTURES / "retire" / "deep.json").read_text()
+    urls = {f"script-00{n}.js": f"{TARGET}{n}.js" for n in (1, 2, 3)}
+    hits = {(h.npm, h.version, h.source) for h in _retire.parse_tool(text, urls)}
+    assert hits == {
+        ("jquery", "3.6.0", f"{TARGET}1.js"),
+        ("lodash", "4.17.15", f"{TARGET}2.js"),
+        ("handlebars", "4.0.11", f"{TARGET}3.js"),
+    }
+
+
+def fake_retire(tmp_path, monkeypatch, script):
+    path = tmp_path / "retire"
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(0o755)
+    monkeypatch.setattr(_retire, "find_tool", lambda tool: str(path))
+
+
+@respx.mock
+def test_retire_results_are_merged_by_package(tmp_path, monkeypatch):
+    no_advisories()
+    log = tmp_path / "args"
+    copy = 'eval "out=\\${$#}"\n'  # the last argument is --outputpath's file
+    # Exit code 13 is how retire says it found vulnerable libraries.
+    fake_retire(
+        tmp_path,
+        monkeypatch,
+        f'echo "$@" > {log}\nls "$4" >> {log}\n{copy}'
+        f'cp "{FIXTURES / "retire" / "deep.json"}" "$out"\nexit 13\n',
+    )
+    jquery = "/*! jQuery v3.6.0 | (c) OpenJS */ var a;"
+    ctx = script_ctx(f"{TARGET}js/jquery.min.js", jquery)
+    lodash = make_page(f"{TARGET}v.js", body='T.VERSION="4.17.15"', source="js")
+    respx.get(lodash.url).respond(
+        200, text='T.VERSION="4.17.15"', headers={"Content-Type": "text/javascript"}
+    )
+    ctx.store.js.append(lodash)
+    result = run(JSGoblin().run(ctx))
+    rows = [r for r in result.tables[0].rows if r[0] in ("jQuery", "Lodash", "lodash")]
+    assert [r[1] for r in rows] == ["3.6.0", "4.17.15"]  # nothing twice
+    assert rows[0][2] == "retire.js, version banner" and rows[1][2] == "retire.js"
+    assert "Unconfirmed" not in rows[1][6]
+    said = log.read_text().split("\n")
+    assert said[0].startswith("--deep --verbose --jspath ")
+    assert "--outputformat json --outputpath " in said[0]
+    assert said[1:3] == ["script-001.js", "script-002.js"]  # neutral names
+    assert not any(f.title == "retire.js second opinion" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        (None, "retire not installed (npm install -g retire)"),
+        ("sleep 30", "retire timed out after 1 seconds"),
+        ("echo 'Error: no network' >&2; exit 1", "retire exited with code 1 and no report: Error"),
+    ],
+)
+@respx.mock
+def test_retire_says_why_it_did_not_run(tmp_path, monkeypatch, script, reason):
+    no_advisories()
+    if script is None:
+        monkeypatch.setattr(_retire, "find_tool", lambda tool: None)
+    else:
+        fake_retire(tmp_path, monkeypatch, script + "\n")
+    ctx = script_ctx(f"{TARGET}js/app.js", "var a = 1;")
+    ctx.settings.tool_limits.retire = 1
+    result = run(JSGoblin().run(ctx))
+    note = next(f for f in result.findings if f.title == "retire.js second opinion")
+    assert note.status == Status.NOT_ASSESSED and reason in note.observed
+
+
+def test_xhr_and_css_fingerprints():
+    from probegoblin.core.browser import NetResponse
+    from probegoblin.modules import _fingerprints
+
+    ctx = make_ctx([make_page(TARGET, source="landing")])
+    ctx.browser = BrowserData(
+        pages=[
+            BrowserPage(
+                url=TARGET, dom="<html><style>:root{--tw-rotate:0}</style><body></body></html>"
+            )
+        ],
+        responses=[
+            NetResponse("https://api.db-ip.com/v2/free?x=1", 200, "fetch", TARGET),
+            NetResponse("https://www.paypal.com/x", 200, "image", TARGET),
+        ],
+        stylesheets=[Script(f"{TARGET}a.css", ".monaco-editor{color:red}", TARGET)],
+    )
+    found, _ = _fingerprints.match(_fingerprints.collect(ctx.store, ctx.browser))
+    how = {d.name: d.evidence for d in found}
+    assert how["db-ip"] == ["XHR request"]
+    assert "CSS" in how["Tailwind CSS"] and "CSS" in how["Monaco Editor"]
+    assert "PayPal" not in how  # an image is not an XHR request
+
+
+def test_update_replaces_the_name_map_and_latest_sources(tmp_path):
+    """0.1.3 listed these two for updating but had no check for them, so they never were."""
+    data = FIXTURES.parent.parent / "probegoblin/data"
+
+    def handler(request):
+        file = data / str(request.url).rsplit("/", 1)[-1]
+        return httpx.Response(200, text=file.read_text()) if file.is_file() else httpx.Response(404)
+
+    up = updater(tmp_path, httpx.MockTransport(handler))
+    for name in OWN_FILES:
+        assert up.own(name).ok, name
+        assert (tmp_path / "data" / name).read_text() == (data / name).read_text()
+
+
+@respx.mock
+def test_fix_links_to_the_latest_release():
+    no_advisories("6.0.4")
+    ctx = script_ctx(f"{TARGET}js/bootbox.min.js", banner("bootbox-5.5.2.min.js"))
+    finding = grouped(run(JSGoblin().run(ctx)))
+    page = "https://www.npmjs.com/package/bootbox"
+    assert finding.remediation == f"Bootbox.js: plan an upgrade to 6.0.4, see {page}"
+    rows = dict(export._rows(finding, ["remediation"], lambda text: text))
+    assert f'see <a href="{page}" rel="noreferrer">{page}</a></div>' in rows["Fix"]
+
+
+def test_links_in_fix_cannot_carry_markup():
+    text = export._e('see https://a.example/"><script>x</script>, ok', lambda t: t)
+    linked = export._linked(text)
+    assert linked.count("<a href=") == 1 and "<script" not in linked
+    assert '<a href="https://a.example/" rel="noreferrer">' in linked

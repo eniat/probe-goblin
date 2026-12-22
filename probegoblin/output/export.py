@@ -6,6 +6,7 @@ import base64
 import hashlib
 import html
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -199,6 +200,15 @@ def _table(table: Table, mask: Mask) -> str:
     )
 
 
+# In text that is already escaped, so a quote is an entity that ends the URL.
+URL = re.compile(r"https?://(?:(?!&(?:quot|#x27|#39|lt|gt);)[^\s<>])*[\w/]")
+
+
+def _linked(escaped: str) -> str:
+    """Escaped text with its URLs made clickable."""
+    return URL.sub(lambda m: f'<a href="{m[0]}" rel="noreferrer">{m[0]}</a>', escaped)
+
+
 def _rows(finding: Finding, attrs, mask: Mask) -> list[tuple[str, str]]:
     rows = []
     if "affected_url" in attrs:
@@ -210,7 +220,8 @@ def _rows(finding: Finding, attrs, mask: Mask) -> list[tuple[str, str]]:
     if "why_it_matters" in attrs:
         rows.append(("Why", f'<div class="why">{_e(finding.why_it_matters, mask)}</div>'))
     if "remediation" in attrs and finding.remediation:
-        rows.append(("Fix", f'<div class="why">{_e(finding.remediation, mask)}</div>'))
+        fix = _linked(_e(finding.remediation, mask))
+        rows.append(("Fix", f'<div class="why">{fix}</div>'))
     if "reproduce" in attrs and finding.reproduce:
         commands = "".join(
             f'<div class="cmd"><pre>{_e(cmd, mask)}</pre>'

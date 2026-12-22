@@ -2423,6 +2423,24 @@
     ],
     "website": "https://lets-blade.com"
   },
+  "Blade React Bridge": {
+    "cats": [
+      18
+    ],
+    "description": "Blade React Bridge turns native Laravel Blade into a React single-page application without writing React, with automatic site lightening.",
+    "icon": "Blade React Bridge.svg",
+    "implies": [
+      "Laravel",
+      "React"
+    ],
+    "js": {
+      "BladeReact.version": ""
+    },
+    "scriptSrc": [
+      "/blade-react/runtime\\.js"
+    ],
+    "website": "https://github.com/kull-works/blade-react-bridge"
+  },
   "Blankshield": {
     "cats": [
       16
@@ -3100,7 +3118,7 @@
     ],
     "saas": true,
     "scriptSrc": [
-      "cdn.getblueshift.com/"
+      "cdn\\.getblueshift\\.com/"
     ],
     "website": "https://blueshift.com"
   },
@@ -4314,6 +4332,21 @@
       "\\.bookvisit\\.com/"
     ],
     "website": "https://bookvisit.com"
+  },
+  "BookWyrm": {
+    "cats": [
+      2
+    ],
+    "description": "BookWyrm is a free, open-source social network for tracking and reviewing books that federates over ActivityPub.",
+    "dom": [
+      "a[href='https://github.com/bookwyrm-social/bookwyrm']"
+    ],
+    "icon": "BookWyrm.png",
+    "oss": true,
+    "scriptSrc": [
+      "/static/js/bookwyrm\\.[0-9a-f]+\\.js"
+    ],
+    "website": "https://joinbookwyrm.com"
   },
   "Bool TypeScript": {
     "cats": [

@@ -12,6 +12,7 @@ from probegoblin.core.context import TargetContext
 from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
 from probegoblin.core.secrets import SecretHit, find_secrets, grep_for, mask
+from probegoblin.modules import _endpoints
 
 MAX_ENDPOINTS = 60
 MAX_SECRETS_SHOWN = 10  # values listed in one secret finding before 'and N more'
@@ -126,8 +127,12 @@ class LeakGoblin(Goblin):
     order = 130
     uses_browser = True
     description = (
-        "Secrets, JS endpoints, cloud buckets, internal hosts and emails (no extra requests)"
+        "Secrets, JS endpoints, cloud buckets, internal hosts and emails (no extra requests "
+        "unless --endpoints)"
     )
+
+    def estimate_requests(self, settings) -> int:
+        return settings.max_endpoints if settings.endpoints else 0
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
@@ -135,9 +140,11 @@ class LeakGoblin(Goblin):
         result.findings.extend(self._secrets(ctx, items))
         endpoints = self._endpoints(ctx, items)
         if endpoints:
+            asked = ctx.settings.endpoints
             result.tables.append(
                 Table(
-                    title="Endpoints referenced in JavaScript and HTML (not requested)",
+                    title="Endpoints referenced in JavaScript and HTML"
+                    + ("" if asked else " (not requested)"),
                     columns=["Endpoint", "Found in"],
                     rows=endpoints[:MAX_ENDPOINTS],
                 )
@@ -162,6 +169,11 @@ class LeakGoblin(Goblin):
                     ],
                 )
             )
+            if asked:
+                checked = await _endpoints.check(self, ctx, [e for e, _ in endpoints])
+                result.findings.extend(checked.findings)
+                if checked.table:
+                    result.tables.append(checked.table)
         result.findings.extend(self._grouped(ctx, items))
         if ctx.browser is None and ctx.store.third_party_scripts:  # bodies come from the browser
             result.findings.append(

@@ -78,6 +78,7 @@ class BrowserData:
     pages: list[BrowserPage] = field(default_factory=list)
     responses: list[NetResponse] = field(default_factory=list)
     scripts: list[Script] = field(default_factory=list)
+    stylesheets: list[Script] = field(default_factory=list)
     console: list[ConsoleMessage] = field(default_factory=list)
     cookies: list[SetCookie] = field(default_factory=list)
     frames: list[FrameResult] = field(default_factory=list)
@@ -325,10 +326,13 @@ class BrowserStage:
             page_url=page_url,
         )
         self.data.responses.append(item)
-        if request.resource_type == "script":
-            self._tasks.append(asyncio.ensure_future(self._capture(response, page_url)))
+        into = {"script": self.data.scripts, "stylesheet": self.data.stylesheets}.get(
+            request.resource_type
+        )
+        if into is not None:
+            self._tasks.append(asyncio.ensure_future(self._capture(response, page_url, into)))
 
-    async def _capture(self, response, page_url: str) -> None:
+    async def _capture(self, response, page_url: str, into: list[Script]) -> None:
         try:
             length = int(response.headers.get("content-length", "0") or 0)
             if length > MAX_SCRIPT_BYTES:
@@ -337,9 +341,7 @@ class BrowserStage:
         except Exception:
             return
         if len(body) <= MAX_SCRIPT_BYTES:
-            self.data.scripts.append(
-                Script(response.url, body.decode("utf-8", errors="replace"), page_url)
-            )
+            into.append(Script(response.url, body.decode("utf-8", errors="replace"), page_url))
 
     async def _frame(self, context, url: str) -> FrameResult:
         page = await context.new_page()

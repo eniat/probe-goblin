@@ -13,12 +13,14 @@ TOOL_NAMES: dict[str, tuple[str, ...]] = {
     "testssl": ("testssl", "testssl.sh"),
     "wafw00f": ("wafw00f",),
     "whatweb": ("whatweb",),
+    "retire": ("retire",),
 }
 
 INSTALL_HINTS: dict[str, str] = {
     "testssl": "sudo apt install testssl.sh",
     "wafw00f": "sudo apt install wafw00f",
     "whatweb": "sudo apt install whatweb",
+    "retire": "npm install -g retire",
     "chromium": "probegoblin setup",
 }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import sys
 import time
@@ -571,3 +572,56 @@ def test_shipped_config_follows_the_installed_version_for_the_user_agent():
 
     shipped = Path(__file__).parent.parent / "config" / "probegoblin.toml"
     assert load_settings(shipped).user_agent == f"ProbeGoblin/{__version__}"
+
+
+# 0.1.4 options
+
+
+def scan(*args):
+    return runner.invoke(cli.app, ["scan", "http://127.0.0.1:1/", "--no-color", *args], input="n\n")
+
+
+def test_urls_and_endpoints_show_in_pre_flight(tmp_path):
+    listed = tmp_path / "urls.txt"
+    listed.write_text(
+        "http://127.0.0.1:1/a\nhttp://127.0.0.1:1/a\nhttp://127.0.0.1:1/x.png\nhttps://b.example/\n"
+    )
+    plain = re.search(r"up to (\d+) Python requests", scan().output)
+    result = scan("--urls", str(listed), "--endpoints")
+    text = " ".join(result.output.replace("│", " ").split())
+    assert "1 of 4 URLs requested" in text and "1 other host, port or scheme" in text
+    assert "Some applications change data on a GET" in text
+    both = re.search(r"up to (\d+) Python requests", result.output)
+    assert plain and both and int(both.group(1)) - int(plain.group(1)) == 1 + 20
+    assert "Nothing was sent" in result.output
+
+
+def test_options_that_need_a_module_or_a_file(tmp_path):
+    assert "--endpoints needs LeakGoblin" in scan("--endpoints", "--headers").output
+    assert "--testssl-json needs TLSGoblin" in scan("--testssl-json", "x", "--headers").output
+    assert "--urls file not found" in scan("--urls", str(tmp_path / "none.txt")).output
+    (tmp_path / "file").write_text("x")
+    said = scan("--testssl-json", str(tmp_path / "file")).output
+    assert "--testssl-json: cannot use" in " ".join(said.split())
+
+
+def test_pre_flight_says_when_the_estimate_is_over_the_cap():
+    text = " ".join(scan("--max-requests", "50").output.replace("│", " ").split())
+    assert "up to 50 Python requests per target (cap 50)" in text
+    assert re.search(r"The selected checks can need \d+\.", text)
+
+
+def test_old_fingerprint_data_is_mentioned_once(monkeypatch, tmp_path):
+    from datetime import date
+
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "RETRIEVED").write_text("2026-01-01 from somewhere\n")
+    monkeypatch.setattr(
+        cli, "data_folders", lambda: [("RetireJS", tmp_path / "a"), ("webapp", tmp_path / "b")]
+    )
+    assert cli.old_data(date(2026, 1, 31)) is None  # 30 days
+    said = cli.old_data(date(2026, 2, 1))
+    assert said == "RetireJS is 31 days old, webapp is 31 days old. Run probegoblin update."
+    text = " ".join(scan().output.replace("│", " ").split())
+    assert text.count("Run probegoblin update") == 1

@@ -37,7 +37,7 @@ probegoblin doctor
 
 - `setup` downloads Chromium for the browser stage and lists any missing system tools.
 - `doctor` shows each tool, its version, Chromium, the fingerprint data dates and which API keys are set.
-- whatweb is optional. Everything else missing is reported as `Not assessed` with the install command, never skipped silently.
+- whatweb is optional, and so is retire.js (`npm install -g retire`), a second opinion on JavaScript libraries. Everything else missing is reported as `Not assessed` with the install command, never skipped silently.
 - Kali blocks plain `pip install` into the system Python, so use pipx.
 - Python 3.11 or later.
 
@@ -65,6 +65,11 @@ probegoblin scan -f targets.txt --save results.txt --json results.json --html re
 probegoblin scan https://example.com --proxy http://127.0.0.1:8080
 ```
 
+```bash
+probegoblin scan https://example.com --urls burp-urls.txt --endpoints
+```
+
+- `--urls` also checks the pages in a list, such as Burp's "Copy URLs in this host". `--endpoints` requests the API endpoints found in JavaScript without a session; some applications change data on a GET, so [read this first](docs/usage.md#endpoints-found-in-javascript).
 - Pre-flight shows the target, the Goblins that will run and the request estimate, then asks before anything is sent. `--yes` skips the question.
 - Several targets read as one assessment: an overview grid, each finding once with the targets it affects, and shared infrastructure.
 - Every option, the how-to guides (Burp, unusual login paths, reports, several targets) and exactly what is sent: [docs/usage.md](docs/usage.md).
@@ -82,10 +87,10 @@ probegoblin scan https://example.com --proxy http://127.0.0.1:8080
 | CORSGoblin | `--cors` | Origin reflection, null origin, wildcards and credentials |
 | RedirectGoblin | `--redirects` | HTTP to HTTPS, downgrades, mixed content, Basic or Digest auth over HTTP |
 | HostGoblin | `--host` | Host and X-Forwarded-Host reflection |
-| DisclosureGoblin | `--disclosure` | Exposed files, admin interfaces, error pages, source maps, security.txt |
+| DisclosureGoblin | `--disclosure` | Exposed files, repositories and metrics, admin interfaces, error pages, source maps, security.txt |
 | RobotsGoblin | `--robots` | Interesting robots.txt and sitemap entries |
 | APIGoblin | `--api` | Swagger and OpenAPI docs, GraphQL, verbose API errors |
-| LeakGoblin | `--leaks` | Secrets, endpoints, buckets, internal hosts and emails in responses |
+| LeakGoblin | `--leaks` | Secrets, endpoints (requested with `--endpoints`), buckets, internal hosts and emails in responses |
 | JSGoblin | `--javascript` | JS library versions with CVEs, EOL and SRI, each detection checked twice |
 | MethodsGoblin | `--methods` | Methods advertised by OPTIONS (never sent) |
 | IPGoblin | `--direct-ip` | Direct access to each resolved IP |
@@ -110,4 +115,4 @@ GPL-3.0-or-later. Copyright (C) 2026 Taine (github.com/eniat).
 - RetireJS repository: RetireJS/retire.js, Apache-2.0.
 - CSP bypass lists: google/csp-evaluator, Apache-2.0.
 - Header grade scoring: from Mozilla's HTTP Observatory grader (mdn/mdn-http-observatory, MPL-2.0); the scores are reimplemented, no code is copied.
-- wafw00f (BSD-3-Clause), testssl.sh (GPL-2.0) and whatweb (GPL-2.0) are run as separate programs, not bundled.
+- wafw00f (BSD-3-Clause), testssl.sh (GPL-2.0), whatweb (GPL-2.0) and retire.js (Apache-2.0) are run as separate programs, not bundled.

@@ -14,6 +14,7 @@ from probegoblin.intelligence.cache import IntelClient, SourceError
 from probegoblin.intelligence.npm_registry import PackageInfo
 
 GITHUB = "https://api.github.com/repos"
+NPM_PAGE = "https://www.npmjs.com/package"
 TAGS_PER_PAGE = 100
 MAX_TAG_PAGES = 30  # GitHub lists tags by name, not date: the newest can be on any page
 # A release tag: v1.2.3, 1.2.3 or 3.0.2-RELEASE; not 2.0.0-rc1 or 1.0-beta
@@ -23,6 +24,19 @@ TAG = re.compile(r"^v?(\d+(?:\.\d+)+)(?:[-_.]?(?:release|final|ga))?$", re.I)
 @lru_cache(maxsize=1)
 def sources() -> dict[str, dict]:
     return tomllib.loads(datafiles.read_text("latest_sources.toml"))
+
+
+def release_page(package: str | None) -> str | None:
+    """The page a person opens to get the latest release: the same source info() reads, or the
+    package that replaced this one. None when there is no public release list."""
+    source = sources().get(package or "", {})
+    if not package or source.get("none"):
+        return None
+    if source.get("github"):  # every project has tags there, not all publish releases
+        return f"https://github.com/{source['github']}/tags"
+    if source.get("url"):
+        return str(source["url"])
+    return f"{NPM_PAGE}/{source.get('npm') or source.get('successor') or package}"
 
 
 async def info(client: IntelClient, package: str, version: str | None) -> PackageInfo | None:

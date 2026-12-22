@@ -4,12 +4,15 @@
 
 rate = 3.0                    # requests per second
 concurrency = 3
-max_requests = 300            # per target; a full run with every module needs about 230
+max_requests = 300            # per target; a full run needs up to 241, or 291 with a full
+                              # --urls file and --endpoints
 timeout = 10.0                # seconds per request
 max_response_bytes = 2097152  # 2 MB
 max_js_bytes = 5242880        # 5 MB
 max_js_files = 30
 max_robots_urls = 20
+max_urls = 30                 # pages requested from a --urls file, per target
+max_endpoints = 20            # endpoints requested with --endpoints, per target
 max_redirects = 5
 blocked_threshold = 5          # consecutive 429/503 (or unexpected 403) before pausing
 browser_page_limit = 8        # per target; JSGoblin's second look can add up to 4 more
@@ -63,6 +66,14 @@ disclosure_paths = [
     "/security.txt",
     "/backup.zip",
     "/site.zip",
+    "/metrics",
+    "/.svn/wc.db",
+    "/.hg/requires",
+    "/debug/pprof/",
+    "/composer.lock",
+    "/package.json",
+    "/docker-compose.yml",
+    "/Dockerfile",
 ]
 
 # URLs containing these words are never requested.
@@ -80,6 +91,17 @@ unsafe_url_words = [
     "unsubscribe",
 ]
 
+# With --endpoints, an endpoint whose path holds one of these as a whole word is left alone:
+# "pay" matches /api/pay and /api/payNow, not /api/payments.
+endpoint_action_words = [
+    "apply", "reset", "send", "create", "update", "cancel", "approve", "pay", "run", "add",
+    "edit", "save", "set", "change", "insert", "submit", "confirm", "reject", "activate",
+    "deactivate", "enable", "disable", "revoke", "grant", "invite", "execute", "exec",
+    "trigger", "start", "stop", "restart", "shutdown", "clear", "purge", "flush", "drop",
+    "import", "upload", "publish", "deploy", "sync", "generate", "regenerate", "rotate",
+    "refund", "transfer", "withdraw", "purchase", "checkout", "redeem", "vote",
+]
+
 # Sent with every request, for example to label engagement traffic for the client.
 [extra_headers]
 # "X-Pentest" = "engagement-id"
@@ -88,3 +110,4 @@ unsafe_url_words = [
 testssl = 900
 wafw00f = 120
 whatweb = 60
+retire = 60

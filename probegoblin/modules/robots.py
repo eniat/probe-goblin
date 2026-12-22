@@ -12,7 +12,11 @@ from probegoblin.core.registry import Goblin
 
 INTERESTING = re.compile(
     r"admin|backup|\.bak|staging|stage|test|dev|internal|api|config|old|private|secret|debug|"
-    r"tmp|temp|upload|console|dashboard|manage|\.git|sql|dump|log|phpmyadmin|cgi-bin",
+    r"tmp|temp|upload|console|dashboard|manage|\.git|sql|phpmyadmin|cgi-bin|"
+    r"\.(?:svn|hg|env)(?![a-z])|"
+    # Whole words only: /logs and /access_log, not /blog, /login or /catalogue
+    r"(?<![a-z])(?:s?ftp|logs?|logfiles?|dumps?|exports?|db|databases?|credentials?|passwd|confidential|"
+    r"restricted|metrics|actuator|phpinfo|webdav)(?![a-z])",
     re.I,
 )
 

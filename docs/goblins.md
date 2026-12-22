@@ -4,7 +4,7 @@ Requests are extra Python requests beyond the shared page store.
 
 ## TechnologyGoblin `--tech`
 
-- Server, language, framework, CMS, JS frameworks, CDN, proxy, hosting and integrations, from the webappanalyzer fingerprints (headers, cookies, HTML, meta, script URLs and content, robots.txt, plus JS globals and DOM from the browser).
+- Server, language, framework, CMS, JS frameworks, CDN, proxy, hosting and integrations, from the webappanalyzer fingerprints (headers, cookies, HTML, meta, script URLs and content, robots.txt, plus JS globals, DOM, background (XHR) requests and stylesheets from the browser).
 - Version and debug headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Debug-Token`, `X-Runtime`, `Server-Timing` and similar).
 - Timing headers (`Server-Timing`, `X-Runtime`, `X-Envoy-Upstream-Service-Time`) are one INFO finding for the whole run, with a count of responses per header and one example value.
 - Favicon mmh3 hash (Shodan format), matched against a small set of verified hashes and always printed.
@@ -101,19 +101,21 @@ Requests are extra Python requests beyond the shared page store.
 ## DisclosureGoblin `--disclosure`
 
 - `/.git/HEAD`, `/.env`, `/.DS_Store`, server-status and server-info, phpinfo, `web.config`, cross-domain policies, backup archives, configurable in the config file.
+- Also `/.svn/wc.db`, `/.hg/requires`, `/debug/pprof/` and `/docker-compose.yml` (MEDIUM), `/metrics`, `/composer.lock`, `/package.json` and `/Dockerfile` (LOW). `docker-compose.yml` is HIGH when it holds a written password or key, which is masked; a `${VARIABLE}` or `_FILE` path does not count.
 - Tech path packs (WordPress, Drupal, Joomla, Spring Boot, Laravel, Symfony, ASP.NET) when the technology is detected or seen in responses.
 - `Admin interface reachable` (MEDIUM): 20 admin and management paths (`/admin`, `/administrator/`, `/wp-admin/`, Tomcat Manager and Host Manager, phpMyAdmin, Adminer, Jenkins, WebLogic, JBoss, Felix, Solr, Kibana, Grafana, Umbraco, TYPO3, Sitecore and others). A 401 counts as reachable. A 200 counts only when it is not the not-found page or the home page and shows a login form or the product's name in its title. 403 is not raised.
-- Content is confirmed (for example `ref:` in `.git/HEAD`, `KEY=value` lines in `.env`) and compared with three not-found baselines before anything is reported. At most 4 KB of each file is read; the heap dump is checked with HEAD only.
-- Every stored response is scanned for stack traces, debug pages, internal paths, default pages and directory listings.
+- Content is confirmed (for example `ref:` in `.git/HEAD`, `KEY=value` lines in `.env`) and compared with three not-found baselines before anything is reported. At most 4 KB of each file is read (64 KB for `package.json`, `composer.lock` and `docker-compose.yml`); the heap dump is checked with HEAD only.
+- Every stored response is scanned for stack traces, debug pages, internal paths, default pages and directory listings (Apache, nginx, Python and Express). API paths are scanned when they answer with an error. The same problem on several pages is one finding listing the pages.
+- One GET to the malformed URL `/%c0`, which some frameworks answer with a debug page. A plain error page raises nothing.
 - Source maps confirmed with a 1 KB read; security.txt parsed against RFC 9116.
-- Requests: about 35 to 50.
+- Requests: about 45 to 60.
 - Limits:
     - Fixed path lists, no brute forcing.
     - A 403 on a dotfile is only reported when the not-found baseline differs.
 
 ## RobotsGoblin `--robots`
 
-- Interesting robots.txt and sitemap entries (admin, backup, staging, dev, internal, API, config and similar), with the status each returned. Off-host entries are listed and never requested.
+- Interesting robots.txt and sitemap entries (admin, backup, staging, dev, internal, API, config, ftp, logs, dump, export, database and similar; the short names count only as whole words, so `/blog` and `/login` do not), with the status each returned. Off-host entries are listed and never requested.
 - Requests: none.
 
 ## APIGoblin `--api`
@@ -122,7 +124,7 @@ Requests are extra Python requests beyond the shared page store.
 - GraphQL introspection with one GET query, never POST.
 - Requests: 1.
 - Limits:
-    - Only the configured API paths are checked.
+    - Only the configured API paths, and API pages from `--urls`, are checked.
     - A server that rejects GET queries is reported as not assessed.
 
 ## LeakGoblin `--leaks`
@@ -130,8 +132,15 @@ Requests are extra Python requests beyond the shared page store.
 - Same-host and third-party JavaScript, HTML and headers already collected: AWS keys, Google API keys, Stripe keys, Slack and GitHub tokens, private keys, JWTs, generic secret assignments, cloud storage buckets, internal hosts and private IPs, email addresses, and API endpoints for testing.
 - Keys that can be public by design (Google browser keys, Stripe publishable keys) are manual checks.
 - One finding per kind of secret and place, for example `JWT in headers`: every value found (masked to its first 4 characters) is listed with the header or line and the URL, up to 10, then a count. A token that changes on every response is one finding, not one per endpoint.
-- Requests: none.
+- Endpoints in JavaScript and HTML are listed, not requested. With `--endpoints`, each gets one GET without a cookie or credential header (see [usage](usage.md#endpoints-found-in-javascript) for what is left out and the warning), and a table gives its status, content type, size and result:
+    - `Data returned without logging in` (MANUAL CHECK): a 200 JSON response with records, or an object with an id, email or username, that is not the not-found page. Field names and the record count are shown, never values.
+    - `Sensitive fields returned without logging in` (LOW): the same, when a field name looks like email, password, token, role, phone, address or similar.
+    - Settings, version and health responses are not raised unless they hold a password or secret field. Anti-CSRF tokens do not count.
+    - Stack traces and verbose errors use DisclosureGoblin's and APIGoblin's rules and titles.
+    - 401 and 403 are the right answer: counted under the table, not raised.
+- Requests: none, or up to 20 with `--endpoints`.
 - Limits:
+    - A public endpoint such as a product list is a manual check too: only you can say what is meant to be public.
     - Pattern matching; generic matches can be false positives.
     - Third-party JS is only scanned when the browser stage runs.
 
@@ -140,6 +149,7 @@ Requests are extra Python requests beyond the shared page store.
 - Runtime: 176 libraries read from the live page by property reads only; 131 of the expressions are verified in Chromium against the real npm packages, the rest are labelled "expression not verified".
 - Static: RetireJS signatures for CDN URLs, version banners, code signatures and file hashes, on same-host and third-party scripts. Whole files are scanned, up to `max_js_bytes`.
 - webpack license files: when a bundle says `For license information please see main.js.LICENSE.txt`, that file is fetched (up to 10) and scanned, as it holds the banners minification removed from the bundle.
+- Scripts are taken from the landing page and the other pages fetched, following `<base href>` on the same host. A single page app's catch-all page is not a source: its relative script paths do not exist.
 - `Some JavaScript files not scanned` (NOT ASSESSED) lists same-host scripts over the `max_js_files` limit (30), scripts that failed to fetch, scripts that returned an HTML page instead (a login redirect or an app's catch-all page), and discovery that stopped before scripts were fetched.
 - For each library: detected version and method, latest version, its release date and where it came from, end of life (endoflife.date), CVEs with affected range, fixed version, CVSS, EPSS and CISA KEV (OSV first, then GitHub and Snyk when configured). Outdated and known vulnerability are separate statuses.
 - Latest version: read live at each scan from the source that publishes the library, so new releases show without updating ProbeGoblin.
@@ -149,10 +159,14 @@ Requests are extra Python requests beyond the shared page store.
     - A source that stops answering (a repository moved, for example) leaves latest Unknown, never a guess.
     - A package its maintainers deprecated, or one replaced by another (popper.js by `@popperjs/core`, Fancybox 3 by `@fancyapps/ui`, raven-js by `@sentry/browser`), counts as outdated even at its last release. The finding says what replaced it and Fix says to move to it; the Markdown table's Latest version says `Replaced by ...` or `Deprecated`.
     - The JavaScript libraries table's Latest column gives the release, its date and source, for example `4.1.0 (2026-11-17, npm)`. Findings name the source only when it is not npm.
+    - Fix ends with a link to where the latest release is published: the npm page, the project's GitHub tags, SheetJS's CDN, or the page of the package that replaced it. The page always shows the newest release, so the link does not go out of date with the report.
 - When no online source answers (a client network with restricted outbound access, for example), CVEs come from the RetireJS data bundled with ProbeGoblin, marked `RetireJS (offline)` in the table and in each finding. Levels then come from RetireJS's own low, medium and high ratings, as it has no CVSS scores, and newer advisories may be missing.
 - When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
 - Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
-- Wappalyzer handoff: when Wappalyzer's fingerprints (the same set TechnologyGoblin uses) read a version for a JavaScript library from a script URL or a JS property, and JSGoblin's own rules found no version for it, that version is assessed like the rest. The name is mapped to its npm package (`probegoblin/data/wappalyzer_npm.toml`, or the js_runtime.yaml entry of the same name). Libraries outside Wappalyzer's JavaScript categories count too when they map to an npm package (DPlayer is a video player, TinyMCE a rich text editor). Libraries with no known package are listed in one `Library versions not looked up` (NOT ASSESSED) finding. A version JSGoblin found itself is never replaced.
+- File banners: the opening comment of each script, and `/*! */` and `@license` comments inside bundles, such as `bootbox.js 5.5.2`, `Magnific Popup - v1.1.0 - 2016-02-20` or a `Version: 5.0.3` line under the library's name. The name and version must come from the same comment, and a version said to be required, included, based on or a licence's is never taken. Used only for libraries with no runtime or RetireJS version. The method shows as `file banner`.
+- Every JavaScript library Wappalyzer's fingerprints detect is listed. One whose version nothing can read is `<name>: version unknown`, never a guess.
+- retire.js second opinion: when the `retire` command is installed, it scans copies of the scripts already collected, under neutral file names, with `--deep`, which also reads minified code. Results are merged by npm package and show `retire.js` as a method. When it is not installed or fails, `retire.js second opinion` (NOT ASSESSED) says why.
+- Wappalyzer handoff: when Wappalyzer's fingerprints (the same set TechnologyGoblin uses) read a version for a JavaScript library from a script URL or a JS property, and JSGoblin's own rules found no version for it, that version is assessed like the rest. The name is mapped to its npm package (`probegoblin/data/wappalyzer_npm.toml`, or the js_runtime.yaml entry of the same name). Libraries outside Wappalyzer's JavaScript categories count too when they map to an npm package (DPlayer is a video player, TinyMCE a rich text editor). Libraries with no known package, from Wappalyzer or a banner, are listed in one `Library versions not looked up` (NOT ASSESSED) finding. A version JSGoblin found itself is never replaced.
 - A version from a filename or a script URL (`?ver=4.1.4`) counts only once the file itself holds it. When the file is read again and does not, the version is dropped and the library shows `Unknown`, with the URL's version as a hint.
 - `Outdated JavaScript libraries`: every confirmed library that is outdated, end of life or has known vulnerabilities is one finding, written as a report entry, at the worst level among them. Observed has a line per library (version, file, latest release, fixed version, end of life) and its top 3 advisories on one line each (ID, level and CVSS, short description), worst first. Fix gives the upgrade for each library, and Reproduce one command per library. How each version was detected and confirmed stays in the JavaScript libraries table. Unconfirmed libraries stay as their own MANUAL CHECK findings until confirmed.
 - A library found in several versions (for example a private copy compiled into a bundle next to the page's global copy) is not a mistake: each copy is loaded and each is checked. The version the runtime check read is the global copy; the others are marked with their file and `global copy is X`, and a current copy not in the finding is listed as `also loaded: X (global, current)`. The Markdown table puts them on one row: `3.3.1 (/js/app.js), 3.7.1 (global)`, with latest and CVEs per version.
@@ -165,6 +179,7 @@ Requests are extra Python requests beyond the shared page store.
     - Runtime: the page is loaded again in a fresh browser and the expression must return the same version.
     - URL path version: confirmed only when the file's own banner agrees.
     - Filename, `?ver=` and Wappalyzer script URL versions: confirmed when the file fetched again holds the version; Reproduce greps for the text around it.
+    - File banner: the file fetched again must state the same version. For retire.js, it must still hold the version it read.
     - Wappalyzer JS property: the page is loaded again and the property must give the same version.
     - Observed shows what matched the first time (`Matched in ...`), then `Confirmed:` or `Not confirmed:` for each check.
     - A version that no check confirms is marked `Unconfirmed` in the table. Its known vulnerability and end of life findings become MANUAL CHECK with the same title, and Why says which level to report at once confirmed. Outdated stays INFO.
@@ -196,6 +211,10 @@ Requests are extra Python requests beyond the shared page store.
     - An expired certificate is MEDIUM; one close to expiry is INFO.
     - Heartbleed and Winshock are CRITICAL; SSLv2, SSLv3, NULL, anonymous and export ciphers, CCS, Ticketbleed, ROBOT and DROWN are HIGH.
     - Anything not listed keeps testssl's rating.
+- Everything testssl rates LOW or worse is shown. A check ProbeGoblin does not know, for example one a newer testssl adds, goes in the group `Other` with testssl's rating. HSTS, HPKP, BREACH, cookie flags and the security header list belong to other Goblins; `cert_caIssuers` and `overall_grade` repeat the trust finding and the summary line.
+- With several certificates each is assessed, marked `(certificate 2)` and so on.
+- The CAA record, key usage, session ticket lifetime, signature algorithms, F5 BIG-IP cookie, private IP in a header and redirect to plain HTTP appear only when rated. The last two are left to LeakGoblin and RedirectGoblin when those raised them.
+- `--testssl-json <folder>` keeps testssl's raw JSON for each target, also after a timeout.
 - Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each.
 - Requests: none from ProbeGoblin (testssl makes its own connections).
 - Limits:

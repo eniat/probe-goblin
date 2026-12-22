@@ -341,7 +341,7 @@ class SafeClient:
     ) -> tuple[httpx.Response, bytes, bool]:
         request = self._client.build_request(method, url, headers=headers)
         if omit_auth:
-            for name in ["cookie", *self.settings.headers]:
+            for name in ["cookie", "authorization", *self.settings.headers]:
                 if name in request.headers:
                     del request.headers[name]
         response = await self._client.send(request, stream=True)

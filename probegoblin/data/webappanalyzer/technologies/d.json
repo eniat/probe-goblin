@@ -1271,6 +1271,19 @@
     ],
     "website": "https://www.delivra.com"
   },
+  "Dell Technologies": {
+    "cats": [
+      19
+    ],
+    "description": "Dell Technologies provides a domain verification service for its business customers.",
+    "dns": {
+      "TXT": [
+        "^dell-technologies-domain-verification=[a-z0-9.-]+_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_[0-9]+$"
+      ]
+    },
+    "icon": "Dell.svg",
+    "website": "https://www.dell.com"
+  },
   "Delm": {
     "cats": [
       100
@@ -4001,6 +4014,35 @@
     },
     "icon": "Dropbox.svg",
     "website": "https://www.dropbox.com"
+  },
+  "Dropify": {
+    "cats": [
+      6
+    ],
+    "description": "Dropify is a hosted ecommerce platform for cash-on-delivery stores, mainly in North Africa and the Middle East.",
+    "headers": {
+      "X-Powered-By": "^Dropify$"
+    },
+    "icon": "Dropify.svg",
+    "implies": [
+      "Next.js"
+    ],
+    "js": {
+      "Dropify.store": ""
+    },
+    "meta": {
+      "generator": "^Dropify$"
+    },
+    "pricing": [
+      "low",
+      "payg",
+      "recurring"
+    ],
+    "saas": true,
+    "scriptSrc": [
+      "[/.]static-content-dropify\\.com/"
+    ],
+    "website": "https://dropify.shop"
   },
   "DropInBlog": {
     "cats": [

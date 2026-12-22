@@ -1966,7 +1966,7 @@
       "pdfjsLib.version": "^(.+)$\\;version:\\1"
     },
     "url": [
-      "/web/viewer\\.html?file=[^&]\\.pdf"
+      "/web/viewer\\.html\\?file=[^&]*\\.pdf"
     ],
     "website": "https://mozilla.github.io/pdf.js/"
   },
@@ -3674,6 +3674,19 @@
       "\\.cookie\\.pii\\.ai/"
     ],
     "website": "https://pii.ai"
+  },
+  "PieFed": {
+    "cats": [
+      2
+    ],
+    "description": "PieFed is a free, open-source link aggregator and discussion forum that federates with Lemmy and other servers over ActivityPub.",
+    "dom": [
+      "a[href^='https://join.piefed.social']",
+      "link[href*='/static/images/piefed_logo_icon']"
+    ],
+    "icon": "PieFed.png",
+    "oss": true,
+    "website": "https://join.piefed.social"
   },
   "Piggy": {
     "cats": [
@@ -7460,6 +7473,22 @@
     ],
     "website": "https://www.privasee.io"
   },
+  "PrivateBin": {
+    "cats": [
+      19
+    ],
+    "cpe": "cpe:2.3:a:privatebin:privatebin:*:*:*:*:*:*:*:*",
+    "description": "PrivateBin is a free, open-source pastebin in which the server has zero knowledge of the pasted data, which is encrypted and decrypted in the browser.",
+    "dom": [
+      "a[href*='github.com/PrivateBin/PrivateBin']"
+    ],
+    "icon": "PrivateBin.svg",
+    "oss": true,
+    "scriptSrc": [
+      "js/privatebin\\.js\\?([\\d.]+)\\;version:\\1"
+    ],
+    "website": "https://privatebin.info"
+  },
   "Prive": {
     "cats": [
       41
@@ -8692,8 +8721,10 @@
     ],
     "description": "PublishPress Blocks is a Gutenberg Blocks page builder plugin that adds extra functionality to the WordPress Block Editor.",
     "dom": {
-      "link[href*='/wp-content/plugins/advanced-gutenberg/assets/css/blocks.css?ver=([\\d\\.]+))?\\;version:\\1']": {
-        "exists": ""
+      "link[href*='/wp-content/plugins/advanced-gutenberg/']": {
+        "attributes": {
+          "href": "/wp-content/plugins/advanced-gutenberg/(?:.+\\?ver=([\\d.]+))?\\;version:\\1"
+        }
       }
     },
     "html": [

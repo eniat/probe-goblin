@@ -4,6 +4,38 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
+### Added
+
+- `--endpoints`: one GET, without a session, to each API endpoint found in JavaScript and HTML, up to 20 per target (`max_endpoints`). A table gives each endpoint's status, content type, size and result, and why any was left out. New findings `Data returned without logging in` (MANUAL CHECK) and `Sensitive fields returned without logging in` (LOW) name the fields and count the records, never the values. Off by default, as some applications change data on a GET.
+- `--urls <file>`: also check a list of pages, such as Burp's "Copy URLs in this host", up to 30 per target (`max_urls`), with the session as normal. Pre-flight says how many are used and why the rest are not.
+- `--testssl-json <folder>`: keep testssl's raw JSON, one file per target, including when it times out.
+- DisclosureGoblin checks `/metrics`, `/.svn/wc.db`, `/.hg/requires`, `/debug/pprof/`, `/composer.lock`, `/package.json`, `/docker-compose.yml` and `/Dockerfile`, each confirmed by its content, and requests one malformed URL (`/%c0`) to see whether the error page shows debug output.
+- JavaScript library versions are read from the files' own banners, for example `bootbox.js 5.5.2` or a `Version: 5.0.3` line under the library's name. The method shows as `file banner`. A version the banner gives for another library or a licence is never used.
+- Optional retire.js second opinion on JavaScript libraries, when the `retire` command is installed (`npm install -g retire`), with its time limit in the config file.
+- npm packages for about 100 more library names, including typeahead.js, Inputmask, intl-tel-input, Bootstrap Table, Lightbox, iCheck and Selectize, each checked against npm.
+- Fix gives a link to where each JavaScript library's latest release is published: its npm page, its GitHub tags, or the package that replaced it. Links in Fix are clickable in the HTML report.
+- Wappalyzer's `xhr` and `css` fingerprints, from the requests and stylesheets the browser already loaded.
+- Pre-flight says when the RetireJS or webappanalyzer data is more than 30 days old, and when the estimate is over the request cap.
+
+### Changed
+
+- RobotsGoblin also picks out ftp, logs, dump, export, database and similar names. Short names count as whole words, so `/blog` and `/login` no longer match `log`.
+- The same stack trace or error page on several pages is one finding listing the pages.
+- RetireJS and webappanalyzer data refreshed.
+
+### Fixed
+
+- Every JavaScript library Wappalyzer detects now reaches JSGoblin. One detected without a version, such as Bootbox.js from `/js/bootbox.min.js`, was dropped and never appeared in the JavaScript libraries table; it is now versioned from its banner or listed as `version unknown`.
+- Express directory listings (`listing directory /ftp`) and Node.js stack traces in Express's HTML error pages were not recognised, and API paths that answered with an error page were never read for stack traces.
+- Scripts were taken from a single page app's catch-all pages, where their relative paths are wrong, so up to 30 requests went to URLs that do not exist, the real scripts on other pages could be crowded out, and `Some JavaScript files not scanned` listed them. Catch-all and not-found pages are no longer script sources.
+- `<base href>` is followed when links and scripts are resolved. A base on another host makes them third-party scripts, which are never requested.
+- testssl results whose check was not in a known group were dropped even when rated, such as `DNS_CAArecord`, `cookie_bigip_f5`, `ipv4_in_header` and `cert_ocspRevoked`, as was every certificate check on a server with several certificates. All results rated LOW or worse are now shown, unknown ones under `Other`.
+- `probegoblin update` never refreshed `wappalyzer_npm.toml` and `latest_sources.toml`, although 0.1.3 said it did.
+- RetireJS's lodash pattern could not be compiled in Python and was dropped silently. It now works, a test covers every bundled pattern, and `probegoblin update` names any it cannot use.
+- A script's license file under `/api-docs/` was treated as an API page and reported for caching and CORS.
+
 ## [0.1.3] - 2026-12-21
 
 ### Changed
@@ -82,7 +114,8 @@ First release.
 - GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
 - Releases are built from version tags by the release workflow.
 
-[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/eniat/probe-goblin/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/eniat/probe-goblin/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/eniat/probe-goblin/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/eniat/probe-goblin/compare/v0.1.0...v0.1.1

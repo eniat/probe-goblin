@@ -178,9 +178,17 @@ class Renderer:
         grid.add_row("Modules", ", ".join(g.name for g in run) or "none")
         for goblin, reason in skipped:
             grid.add_row("Skipped", Text(f"{goblin.name}: {reason}", style="grey62"))
-        grid.add_row(
-            "Requests", f"up to {min(requests, cap)} Python requests per target (cap {cap})"
-        )
+        sent = f"up to {min(requests, cap)} Python requests per target (cap {cap})"
+        grid.add_row("Requests", sent)
+        if requests > cap:
+            grid.add_row(
+                "",
+                Text(
+                    f"The selected checks can need {requests}. Checks past the cap show as not "
+                    f"assessed; --max-requests {requests} fits them all.",
+                    style="gold1",
+                ),
+            )
         if browser_note == "up to":
             loads = f"up to {browser_loads} page loads per target"
         else:

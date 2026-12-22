@@ -6,7 +6,7 @@ import time
 import pytest
 import respx
 
-from probegoblin.core.models import SEVERITIES, Status
+from probegoblin.core.models import SEVERITIES, Finding, Status
 from probegoblin.core.registry import discover
 from probegoblin.modules import tls as tls_module
 from probegoblin.modules import waf as waf_module
@@ -401,3 +401,118 @@ def test_ctrl_c_stops_external_tool(tmp_path):
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+# testssl results that are not in a group, and --testssl-json
+
+
+def tls_items(*rows):
+    return [tls_module.Item(id_, "a/192.0.2.1", severity, text) for id_, severity, text in rows]
+
+
+def tls_rows(items):
+    return {row[1]: row[0] for row in TLSGoblin()._table(items).rows}
+
+
+KNOWN = {
+    "DNS_CAArecord": "Certificate",
+    "cert_keyUsage": "Certificate",
+    "cert_extKeyUsage": "Certificate",
+    "cert_mustStapleExtension": "Certificate",
+    "cert_serialNumberLen": "Certificate",
+    "cert_ocspRevoked": "Certificate",
+    "TLS_session_ticket": "Forward secrecy",
+    "FS_TLS12_sig_algs": "Forward secrecy",
+    "FS_TLS13_sig_algs": "Forward secrecy",
+    "pre_128cipher": "Ciphers",
+    "cookie_bigip_f5": "HTTP response",
+    "ipv4_in_header": "HTTP response",
+    "insecure_redirect": "HTTP response",
+}
+
+
+def test_tls_known_checks_are_in_their_group_with_a_plain_name():
+    items = tls_items(*[(id_, "MEDIUM", "x") for id_ in KNOWN])
+    rows = tls_rows(items)
+    assert rows == {tls_module.LABELS[id_]: group for id_, group in KNOWN.items()}
+    found = TLSGoblin()._findings(landing_ctx(), items)
+    assert len(found) == len(KNOWN) and all(f.status == Status.MEDIUM for f in found)
+    # Unrated, they would only bury the rest of the table.
+    assert tls_rows(tls_items(*[(id_, "INFO", "x") for id_ in KNOWN])) == {}
+
+
+def test_tls_unknown_rated_result_is_never_lost():
+    items = tls_items(("brand_new_check", "HIGH", "broken"), ("another_new_one", "INFO", "fine"))
+    assert tls_rows(items) == {"brand_new_check": "Other"}
+    (finding,) = TLSGoblin()._findings(landing_ctx(), items)
+    assert finding.title == "Other: brand_new_check" and finding.status == Status.HIGH
+    assert finding.reproduce == [f"testssl {TARGET}"]
+    assert "1 high" in summary(items)
+
+
+def test_tls_repeats_and_other_goblins_checks_are_left_out():
+    items = tls_items(
+        ("HSTS_time", "MEDIUM", "x"),
+        ("HSTS_multiple", "MEDIUM", "x"),
+        ("HPKP_SPKIs", "HIGH", "x"),
+        ("cert_caIssuers", "CRITICAL", "x"),
+        ("overall_grade", "CRITICAL", "T"),
+        ("security_headers", "MEDIUM", "--"),
+    )
+    assert tls_rows(items) == {} and TLSGoblin()._findings(landing_ctx(), items) == []
+
+
+def test_tls_header_checks_are_left_to_the_goblin_that_raised_them():
+    from probegoblin.core.models import ModuleResult
+
+    items = tls_items(("ipv4_in_header", "MEDIUM", "X-Backend: 10.1.2.3"))
+    ctx = landing_ctx()
+    ctx.results["LeakGoblin"] = ModuleResult(
+        module="LeakGoblin",
+        findings=[
+            Finding(
+                module="LeakGoblin",
+                title="Internal hostnames or private addresses",
+                status=Status.INFO,
+                affected_url=TARGET,
+                why_it_matters="x",
+            )
+        ],
+    )
+    assert TLSGoblin()._findings(ctx, items) == [] and len(tls_rows(items)) == 1
+
+
+def test_tls_ids_with_a_certificate_suffix():
+    items = tls_items(
+        ("cert_notAfter <hostCert#1>", "OK", "2027-01-01 00:00"),
+        ("cert_expirationStatus <hostCert#1>", "OK", "300 >= 60 days"),
+        ("cert_expirationStatus <hostCert#2>", "CRITICAL", "expired"),
+        ("cert_keySize <hostCert#2>", "HIGH", "RSA 1024 bits"),
+        ("cert_caIssuers <hostCert#2>", "CRITICAL", "x"),
+    )
+    rows = tls_rows(items)
+    assert rows["Key size (certificate 2)"] == "Certificate"
+    titles_ = {
+        f.title: f for f in TLSGoblin()._findings(landing_ctx(), items) if f.status in SEVERITIES
+    }
+    assert set(titles_) == {"Certificate expiry", "Weak certificate key"}
+    assert "(certificate 2)" in titles_["Weak certificate key"].observed
+    assert "valid until 2027-01-01" in summary(items)
+
+
+def test_testssl_json_is_kept_even_on_a_timeout(tmp_path, monkeypatch):
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    fixture = FIXTURES / "testssl" / "selfsigned.json"
+    fake_tool(tmp_path, monkeypatch, tls_module, "testssl", f'cp "{fixture}" "$2"\n')
+    settings = fast_settings()
+    settings.testssl_json = folder
+    run(TLSGoblin().run(landing_ctx(settings)))
+    kept = folder / "app.example.com_443.json"
+    assert kept.read_text() == fixture.read_text()
+    fake_tool(tmp_path, monkeypatch, tls_module, "testssl", 'echo "[ {" > "$2"\nsleep 30\n')
+    settings.tool_limits.testssl = 1
+    result = run(TLSGoblin().run(landing_ctx(settings)))
+    assert "timed out after 1 seconds, partial results kept in" in result.not_assessed_reason
+    files = sorted(folder.iterdir())
+    assert len(files) == 2 and kept.read_text() == fixture.read_text()  # never overwritten

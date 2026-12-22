@@ -8,6 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from probegoblin.core import datafiles, jsruntime
 from probegoblin.core.cookies import parse_set_cookie
@@ -53,6 +54,8 @@ class Fingerprint:
     browser_only: bool = False
     js: dict[str, list[Pattern]] = field(default_factory=dict)
     dom: list[DomCheck] = field(default_factory=list)
+    xhr: list[Pattern] = field(default_factory=list)
+    css: list[Pattern] = field(default_factory=list)
 
 
 @dataclass
@@ -191,6 +194,8 @@ def load() -> tuple[list[Fingerprint], dict[int, str]]:
                 browser_only=bool(entry.get("js") or entry.get("dom")),
                 js=_keyed_raw(entry.get("js")),
                 dom=_dom(entry.get("dom")),
+                xhr=_patterns(entry.get("xhr", [])),
+                css=_patterns(entry.get("css", [])),
             )
             fingerprints.append(fp)
     return fingerprints, categories
@@ -211,9 +216,12 @@ class Evidence:
     robots: str = ""
     js: dict[str, list[str]] = field(default_factory=dict)
     dom: dict[str, list[dict]] = field(default_factory=dict)
+    xhr: list[str] = field(default_factory=list)  # hosts, and URLs without their query
+    css: list[str] = field(default_factory=list)
     browser: bool = False
 
 
+STYLE_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.I | re.S)
 TAG_RE = re.compile(r"<(script|style)\b.*?</\1>|<[^>]+>", re.I | re.S)
 
 
@@ -248,9 +256,17 @@ def collect(store: PageStore, browser=None) -> Evidence:
                 ev.dom.setdefault(selector, []).append(item)
             if page.dom:
                 ev.html.append(page.dom[:HTML_SCAN_BYTES])
+                ev.css.extend(STYLE_RE.findall(page.dom[:HTML_SCAN_BYTES]))
         for script in browser.scripts:
             if script.url not in ev.script_src:
                 ev.script_src.append(script.url)
+        ev.css.extend(sheet.body[:HTML_SCAN_BYTES] for sheet in browser.stylesheets)
+        for response in browser.responses:
+            if response.resource_type in ("xhr", "fetch"):
+                parts = urlsplit(response.url)
+                for value in (parts.hostname or "", f"{parts.scheme}://{parts.netloc}{parts.path}"):
+                    if value and value not in ev.xhr:
+                        ev.xhr.append(value)
     for page in store.all_pages():
         if page.status is None or page.source == "baseline":
             continue
@@ -279,6 +295,8 @@ def collect(store: PageStore, browser=None) -> Evidence:
             ev.scripts.extend(info.inline_scripts)
     for page in store.js:
         ev.scripts.append(page.text)
+        if page.url not in ev.script_src:  # one from a --urls file has no script tag
+            ev.script_src.append(page.url)
     for _page, src in store.third_party_scripts:
         if src not in ev.script_src:
             ev.script_src.append(src)
@@ -301,9 +319,10 @@ def _check(patterns: list[Pattern], values: list[str]) -> tuple[int, str | None]
     return best
 
 
-def match(ev: Evidence) -> tuple[list[Detection], bool]:
-    """Return detections and whether any fingerprint needed browser data to decide."""
-    fingerprints, categories = load()
+def match(ev: Evidence, only: list[Fingerprint] | None = None) -> tuple[list[Detection], bool]:
+    """Return detections and whether any fingerprint needed browser data to decide. only:
+    match these fingerprints alone, with nothing implied by them."""
+    fingerprints = load()[0] if only is None else only
     found: dict[str, Detection] = {}
 
     def add(fp: Fingerprint, where: str, result: tuple[int, str | None] | None) -> None:
@@ -339,6 +358,10 @@ def match(ev: Evidence) -> tuple[list[Detection], bool]:
             add(fp, "page text", _check(fp.text, ev.text))
         if fp.scripts:
             add(fp, "script content", _check(fp.scripts, ev.scripts))
+        if fp.xhr and ev.xhr:
+            add(fp, "XHR request", _check(fp.xhr, ev.xhr))
+        if fp.css and ev.css:
+            add(fp, "CSS", _check(fp.css, ev.css))
         if ev.browser:
             for chain, patterns in fp.js.items():
                 if chain in ev.js:
@@ -366,6 +389,8 @@ def match(ev: Evidence) -> tuple[list[Detection], bool]:
                     add(fp, "DOM text", _check(check.text, [i["text"] for i in items]))
 
     detections = {k: v for k, v in found.items() if v.confidence >= 50}
+    if only is not None:
+        return sorted(detections.values(), key=lambda d: d.name.lower()), False
     by_name = {fp.name: fp for fp in fingerprints}
 
     # Implied technologies, transitively.
@@ -430,13 +455,20 @@ class Sighting:
 
 
 @lru_cache(maxsize=1)
-def _wappalyzer_npm() -> dict:
+def name_map() -> dict:
+    """wappalyzer_npm.toml: library names and their npm packages."""
     return tomllib.loads(datafiles.read_text("wappalyzer_npm.toml"))
+
+
+@lru_cache(maxsize=1)
+def split_names() -> dict[str, str]:
+    """Libraries whose package depends on the major version, by lower-case name."""
+    return {name.lower(): name for name in name_map().get("split", {})}
 
 
 def wappalyzer_package(name: str, version: str) -> tuple[str | None, str]:
     """npm package and display name for a library Wappalyzer named."""
-    data = _wappalyzer_npm()
+    data = name_map()
     runtime = {spec.name: spec for spec in jsruntime.libraries()}
     spec = runtime.get(data.get("alias", {}).get(name, name))
     if spec is not None:
@@ -448,7 +480,7 @@ def wappalyzer_package(name: str, version: str) -> tuple[str | None, str]:
 
 
 def _has_package(name: str) -> bool:
-    data = _wappalyzer_npm()
+    data = name_map()
     runtime = {spec.name for spec in jsruntime.libraries()}
     return (
         data.get("alias", {}).get(name, name) in runtime
@@ -458,17 +490,25 @@ def _has_package(name: str) -> bool:
 
 
 @lru_cache(maxsize=1)
-def library_fingerprints() -> list[Fingerprint]:
-    """Fingerprints for JavaScript libraries that can read a version from a script URL or a
-    JS property: the evidence JSGoblin can check again. A library category, or any category
-    when the name maps to an npm package (DPlayer is a video player, for example)."""
+def all_libraries() -> list[Fingerprint]:
+    """Fingerprints for JavaScript libraries: a library category, or any category when the
+    name maps to an npm package (DPlayer is a video player, for example)."""
     fingerprints, categories = load()
     out = []
     for fp in fingerprints:
         names = [categories.get(c, "") for c in fp.categories]
         library = any(word in name for name in names for word in LIBRARY_CATEGORIES)
-        if not library and not _has_package(fp.name):
-            continue
+        if library or _has_package(fp.name):
+            out.append(fp)
+    return out
+
+
+@lru_cache(maxsize=1)
+def library_fingerprints() -> list[Fingerprint]:
+    """Library fingerprints that can read a version from a script URL or a JS property: the
+    evidence JSGoblin can check again."""
+    out = []
+    for fp in all_libraries():
         patterns = fp.script_src + [p for ps in fp.js.values() for p in ps]
         if any(_reads_version(p) for p in patterns):
             out.append(fp)
@@ -476,8 +516,27 @@ def library_fingerprints() -> list[Fingerprint]:
 
 
 def library_chains() -> list[str]:
-    """JS properties the browser should read for library versions."""
-    return sorted({chain for fp in library_fingerprints() for chain in fp.js})
+    """JS properties the browser should read for libraries and their versions."""
+    return sorted({chain for fp in all_libraries() for chain in fp.js})
+
+
+def is_script_library(name: str) -> bool:
+    """A library worth naming without a version. UI frameworks that are only CSS are not,
+    unless they map to an npm package."""
+    fingerprints, categories = load()
+    fp = next((f for f in fingerprints if f.name == name), None)
+    if fp is None:
+        return False
+    return _has_package(name) or any("JavaScript" in categories.get(c, "") for c in fp.categories)
+
+
+def script_for(name: str, scripts: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """The (page, src) whose URL a library's fingerprint matches."""
+    fp = next((f for f in all_libraries() if f.name == name), None)
+    for page, src in scripts if fp else []:
+        if fp and any(p.match(src)[0] for p in fp.script_src):
+            return page, src
+    return None
 
 
 def _reads_version(pattern: Pattern) -> bool:

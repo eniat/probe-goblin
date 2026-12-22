@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,9 +29,22 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "cipher_order",
             "cipher-tls*",
             "cipher-ssl*",
+            "cipher_order-*",
+            "pre_128cipher",
         ],
     ),
-    ("Forward secrecy", "-f", ["FS", "FS_ECDHE_curves", "DH_groups"]),
+    (
+        "Forward secrecy",
+        "-f",
+        [
+            "FS",
+            "FS_ECDHE_curves",
+            "DH_groups",
+            "FS_TLS12_sig_algs",
+            "FS_TLS13_sig_algs",
+            "TLS_session_ticket",
+        ],
+    ),
     (
         "Certificate",
         "-S",
@@ -48,6 +64,15 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "certificate_transparency",
             "certs_list_ordering_problem",
             "intermediate_cert_*",
+            "cert_ocspRevoked",
+            "cert_crlRevoked",
+            "pwnedkeys",
+            "cert_eTLS",
+            "cert_keyUsage",
+            "cert_extKeyUsage",
+            "cert_mustStapleExtension",
+            "cert_serialNumberLen",
+            "DNS_CAArecord",
         ],
     ),
     ("Renegotiation", "-R", ["secure_renego", "secure_client_renego"]),
@@ -62,6 +87,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "opossum",
             "ROBOT",
             "POODLE_SSL",
+            "POODLE_TLS",
             "fallback_SCSV",
             "SWEET32",
             "FREAK",
@@ -76,9 +102,52 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "GREASE",
         ],
     ),
+    ("HTTP response", "-h", ["insecure_redirect", "ipv4_in_header", "cookie_bigip_f5"]),
+    # Anything else testssl rates LOW or worse, so a check a newer testssl adds is never lost.
+    ("Other", "", []),
 ]
-# Owned by other modules, so not repeated here.
-SKIP = {"HSTS", "HPKP", "BREACH", "security_headers", "cookie_count", "cookie_secure"}
+OTHER = len(GROUPS) - 1
+# Owned by other modules (headers, cookies, BREACH), or repeats of the trust finding
+# (cert_caIssuers) and the summary (overall_grade), so not shown here.
+SKIP = {
+    "HSTS",
+    "HPKP",
+    "BREACH",
+    "security_headers",
+    "cookie_count",
+    "cookie_secure",
+    "cookie_httponly",
+    "cert_caIssuers",
+    "overall_grade",
+}
+SKIP_PREFIXES = ("HSTS_", "HPKP_")
+# Shown only when testssl rates them LOW or worse (or could not check them): otherwise they
+# are detail that would bury the rest of the table.
+QUIET = {
+    "pre_128cipher",
+    "FS_TLS12_sig_algs",
+    "FS_TLS13_sig_algs",
+    "TLS_session_ticket",
+    "cert_ocspRevoked",
+    "cert_crlRevoked",
+    "pwnedkeys",
+    "cert_eTLS",
+    "cert_keyUsage",
+    "cert_extKeyUsage",
+    "cert_mustStapleExtension",
+    "cert_serialNumberLen",
+    "DNS_CAArecord",
+    "POODLE_TLS",
+    "insecure_redirect",
+    "ipv4_in_header",
+    "cookie_bigip_f5",
+}
+# testssl checks another Goblin makes too: (Goblin, its finding title). The row stays in the
+# table; the finding is left to that Goblin when it raised one.
+ALSO_RAISED_BY = {
+    "insecure_redirect": ("RedirectGoblin", re.compile(r"^HTTPS redirects to plain HTTP$")),
+    "ipv4_in_header": ("LeakGoblin", re.compile(r"^Internal hostnames or private addresses$")),
+}
 VULN_FLAGS = {
     "heartbleed": "-H",
     "CCS": "-I",
@@ -94,6 +163,8 @@ VULN_FLAGS = {
     "LUCKY13": "-L",
     "winshock": "-WS",
     "RC4": "-4",
+    "TLS_session_ticket": "-S",
+    "pre_128cipher": "-S",
 }
 TITLES = {
     "SSLv2": "SSLv2 offered",
@@ -112,6 +183,13 @@ TITLES = {
     "secure_client_renego": "Client-initiated renegotiation",
     "secure_renego": "Secure renegotiation",
     "CRIME_TLS": "TLS compression (CRIME)",
+    "cert_ocspRevoked": "Certificate revoked",
+    "cert_crlRevoked": "Certificate revoked",
+    "DNS_CAArecord": "No DNS CAA record",
+    "TLS_session_ticket": "TLS session ticket lifetime",
+    "insecure_redirect": "Redirect to plain HTTP",
+    "ipv4_in_header": "Private IP address in a response header",
+    "cookie_bigip_f5": "F5 BIG-IP cookie reveals an internal address",
 }
 # Plain names for the TLS table. Unlisted ids are shown as testssl names them.
 LABELS = {
@@ -158,6 +236,23 @@ LABELS = {
     "fallback_SCSV": "Downgrade protection (SCSV)",
     "LOGJAM-common_primes": "LOGJAM common primes",
     "winshock": "Winshock",
+    "POODLE_TLS": "POODLE (TLS)",
+    "pre_128cipher": "128 cipher limit bug",
+    "FS_TLS12_sig_algs": "TLS 1.2 signature algorithms",
+    "FS_TLS13_sig_algs": "TLS 1.3 signature algorithms",
+    "TLS_session_ticket": "Session ticket lifetime",
+    "cert_ocspRevoked": "Revoked (OCSP)",
+    "cert_crlRevoked": "Revoked (CRL)",
+    "pwnedkeys": "Known compromised key (pwnedkeys)",
+    "cert_eTLS": "eTLS (ETS) visibility information",
+    "cert_keyUsage": "Key usage",
+    "cert_extKeyUsage": "Extended key usage",
+    "cert_mustStapleExtension": "OCSP must staple",
+    "cert_serialNumberLen": "Serial number length",
+    "DNS_CAArecord": "DNS CAA record",
+    "insecure_redirect": "Redirect to plain HTTP",
+    "ipv4_in_header": "Private IP address in a header",
+    "cookie_bigip_f5": "F5 BIG-IP cookie",
 }
 # The colours testssl.sh 3.2 prints each rating in, so the table reads like testssl's own output.
 # INFO is printed plain. FLAG marks ProbeGoblin's own rows, which testssl does not rate: it takes
@@ -256,16 +351,35 @@ def parse_testssl(text: str) -> list[Item]:
     return items
 
 
-def group_of(item_id: str) -> tuple[str, str] | None:
-    place = _place(item_id)
+def base_id(item_id: str) -> str:
+    """The id without the suffix testssl adds when a server has several certificates, such as
+    ' <hostCert#2>'."""
+    return item_id.split(" ", 1)[0]
+
+
+def skipped(item_id: str) -> bool:
+    base = base_id(item_id)
+    return base in SKIP or base.startswith(SKIP_PREFIXES)
+
+
+def group_of(item: Item) -> tuple[str, str] | None:
+    place = _place(item)
     if place is None:
         return None
     name, flag, _ids = GROUPS[place[0]]
     return name, flag
 
 
-def _place(item_id: str) -> tuple[int, int] | None:
-    """Group index and position in that group, so the table keeps testssl's natural order."""
+def _place(item: Item) -> tuple[int, int] | None:
+    """Group index and position in that group, so the table keeps testssl's natural order. None
+    for what is not shown: other modules' checks, and detail testssl does not rate."""
+    if skipped(item.id):
+        return None
+    item_id = base_id(item.id)
+    rated = item.severity in TESTSSL_LEVEL
+    quiet = item_id in QUIET or item_id.startswith("cipher_order-")
+    if quiet and not rated and item.severity != "WARN":
+        return None
     for group, (_name, _flag, ids) in enumerate(GROUPS):
         for position, pattern in enumerate(ids):
             if pattern.endswith("*"):
@@ -273,7 +387,7 @@ def _place(item_id: str) -> tuple[int, int] | None:
                     return group, position
             elif item_id == pattern:
                 return group, position
-    return None
+    return (OTHER, 0) if rated else None
 
 
 def wildcard_items(items: list[Item]) -> list[Item]:
@@ -306,7 +420,7 @@ def level_of(item: Item) -> tuple[Status, str]:
         if "expired" in item.finding.lower():
             return Status.MEDIUM, "The certificate has expired."
         return Status.INFO, "Not expired yet, so a reminder rather than a finding."
-    base = item.id.split()[0]  # testssl adds " <hostCert#2>" when a server has several
+    base = base_id(item.id)
     if base.startswith("BEAST_CBC_"):
         base = "BEAST"
     level = LEVELS.get(base)
@@ -320,7 +434,7 @@ def rating_line(item: Item, level: Status, reason: str = "") -> str:
 
 
 def summary(items: list[Item]) -> str:
-    by_id = {i.id: i for i in items}
+    by_id = {base_id(i.id): i for i in reversed(items)}  # the first certificate, when several
     offered = [
         label
         for key, label in (
@@ -342,9 +456,9 @@ def summary(items: list[Item]) -> str:
             cert += " (wildcard)"
         parts.append(cert)
     counts: dict[Status, int] = {}
-    reported = {(i.id, i.finding) for i in items if i.id != "cert_notAfter"}
+    reported = {(i.id, i.finding) for i in items if base_id(i.id) != "cert_notAfter"}
     for item in items:
-        if (item.id, item.finding) not in reported or item.id in SKIP or not group_of(item.id):
+        if (item.id, item.finding) not in reported or not group_of(item):
             continue
         reported.discard((item.id, item.finding))
         if item.severity in TESTSSL_LEVEL:
@@ -382,7 +496,7 @@ class TLSGoblin(Goblin):
 
     def reproduce(self, ctx: TargetContext, flag: str) -> str:
         pin = f" --ip {ctx.settings.pinned_ip}" if ctx.settings.pinned_ip else ""
-        return f"testssl {flag}{pin} {ctx.target}"
+        return f"testssl{f' {flag}' if flag else ''}{pin} {ctx.target}"
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
@@ -392,13 +506,18 @@ class TLSGoblin(Goblin):
         limit = ctx.settings.tool_limits.testssl
         with tempfile.TemporaryDirectory(prefix="probegoblin-") as tmp:
             jsonfile = Path(tmp) / "testssl.json"
+            kept: Path | None = None
             try:
                 run = await run_tool(self.command(ctx, jsonfile), limit)
             except OSError as exc:
                 result.not_assessed_reason = f"testssl.sh failed to start: {exc}"
                 return result
+            finally:  # also when it timed out or was interrupted: what it wrote so far
+                kept = keep_json(ctx, jsonfile)
             if run.timed_out:
-                result.not_assessed_reason = f"timed out after {limit} seconds"
+                result.not_assessed_reason = f"timed out after {limit} seconds" + (
+                    f", partial results kept in {kept}" if kept else ""
+                )
                 return result
             try:
                 items = parse_testssl(jsonfile.read_text("utf-8"))
@@ -418,8 +537,8 @@ class TLSGoblin(Goblin):
         ips = {i.ip for i in items if i.ip}
         shown = []
         for item in [*items, *wildcard_items(items)]:
-            place = _place(item.id)
-            if place is None or item.id in SKIP:
+            place = _place(item)
+            if place is None:
                 continue
             # One row per cipher category; individual ciphers only when rated LOW or worse.
             if item.id.startswith("cipher-") and item.severity not in PROBLEM | {"LOW"}:
@@ -468,30 +587,35 @@ class TLSGoblin(Goblin):
         # listing the CBC ciphers. They are one problem, so the ciphers join the verdict.
         beast_ips = {i.ip for i in items if i.id == "BEAST"}
         for item in items:
-            if item.id in SKIP:
-                continue
             if item.id.startswith("BEAST_CBC_") and item.ip in beast_ips:
                 continue
-            group = group_of(item.id)
+            group = group_of(item)
             if group is None:
                 continue
+            if _raised_elsewhere(ctx, item):
+                continue
             name, flag = group
-            flag = VULN_FLAGS.get(item.id, flag)
+            base = base_id(item.id)
+            flag = VULN_FLAGS.get(base, flag)
             key = (item.id, item.finding)
             if key in seen:
                 continue
-            if item.id == "cert_notAfter" and any(i.id == "cert_expirationStatus" for i in items):
+            if base == "cert_notAfter" and any(
+                base_id(i.id) == "cert_expirationStatus" for i in items
+            ):
                 continue  # same problem as cert_expirationStatus, kept in the table only
             seen.add(key)
             observed = f"testssl {item.severity}: {item.finding}"
             if item.ip and several_ips:
                 observed += f" ({item.ip.split('/')[-1]})"
+            if _certificate(item):
+                observed += f" ({_certificate(item)})"
             if item.id == "BEAST":
                 observed += _beast_ciphers(items, item.ip)
             if item.severity == "WARN":
                 out.append(
                     self.finding(
-                        title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                        title=TITLES.get(base) or f"{name}: {_label(item)}",
                         status=Status.NOT_ASSESSED,
                         affected_url=ctx.target,
                         observed=f"Not assessed: {observed}",
@@ -502,7 +626,7 @@ class TLSGoblin(Goblin):
             if item.severity == "OK":
                 out.append(
                     self.finding(
-                        title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                        title=TITLES.get(base) or f"{name}: {_label(item)}",
                         status=Status.OK,
                         affected_url=ctx.target,
                         observed=observed,
@@ -518,7 +642,7 @@ class TLSGoblin(Goblin):
             level, reason = level_of(item)
             out.append(
                 self.finding(
-                    title=TITLES.get(item.id) or f"{name}: {_label(item)}",
+                    title=TITLES.get(base) or f"{name}: {_label(item)}",
                     status=level,
                     affected_url=ctx.target,
                     observed=observed,
@@ -596,6 +720,37 @@ class TLSGoblin(Goblin):
         ]
 
 
+def keep_json(ctx: TargetContext, jsonfile: Path) -> Path | None:
+    """Copy testssl's raw JSON to the --testssl-json folder, one file per target. An earlier
+    file is never overwritten."""
+    folder = ctx.settings.testssl_json
+    if folder is None or not jsonfile.is_file():
+        return None
+    name = re.sub(r"[^\w.-]+", "_", f"{ctx.host}_{ctx.port}")
+    target = folder / f"{name}.json"
+    if target.exists():
+        target = folder / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    try:
+        shutil.copyfile(jsonfile, target)
+    except OSError:
+        return None
+    return target
+
+
+def _raised_elsewhere(ctx: TargetContext, item: Item) -> bool:
+    module, title = ALSO_RAISED_BY.get(base_id(item.id), ("", None))
+    result = ctx.results.get(module)
+    if title is None or result is None:
+        return False
+    return any(f.status in SEVERITIES and title.search(f.title) for f in result.findings)
+
+
+def _certificate(item: Item) -> str:
+    """'certificate 2' for an id ending in ' <hostCert#2>'."""
+    match = re.search(r"<hostCert#(\d+)>", item.id)
+    return f"certificate {match.group(1)}" if match else ""
+
+
 def _beast_ciphers(items: list[Item], ip: str) -> str:
     """The CBC ciphers testssl lists per protocol for BEAST, one line each."""
     lines = []
@@ -618,7 +773,8 @@ def _label(item: Item) -> str:
         return f"Server picks the cipher ({item.id.split('-')[-1]})"
     if item.id.startswith("BEAST_CBC_"):
         return f"BEAST CBC ciphers ({item.id.removeprefix('BEAST_CBC_')})"
-    return LABELS.get(item.id, item.id)
+    label = LABELS.get(base_id(item.id), base_id(item.id))
+    return f"{label} ({_certificate(item)})" if _certificate(item) else label
 
 
 def _result(item: Item) -> str:
@@ -651,6 +807,10 @@ def _why(group: str, item: Item) -> str:
         "Renegotiation": "Insecure renegotiation can allow request injection or denial of "
         "service.",
         "TLS compression": "TLS compression allows the CRIME attack on secrets in requests.",
+        "HTTP response": "Seen in the HTTP response testssl.sh requested; it tells an attacker "
+        "about internal systems, or sends visitors to an unencrypted page.",
+        "Other": "testssl.sh rates this, and ProbeGoblin has no explanation of its own for it "
+        "yet. Run testssl.sh on the target and read its output.",
         "Vulnerabilities": "testssl.sh's version-based and configuration-based checks can be "
         "wrong; confirm before reporting.",
     }

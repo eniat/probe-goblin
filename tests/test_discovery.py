@@ -224,3 +224,64 @@ def test_request_cap_holds_when_requests_wait_for_the_rate_limit():
     store, sent = run(go())
     assert store.limit_reason == "request cap reached"
     assert len(respx.calls) == sent <= 5
+
+
+# Scripts on catch-all pages, and <base href>
+
+SHELL = (
+    '<html><head><title>App</title>{base}</head><body><script src="main.js"></script>'
+    '<script src="vendor/lib.js"></script><script src="https://cdn.example.net/x.js"></script>'
+    "</body></html>"
+)
+
+
+def paths(route_calls):
+    return [c.request.url.path for c in route_calls]
+
+
+@respx.mock
+def test_catch_all_pages_are_not_script_sources():
+    """A single page app answers every path with its shell, whose relative scripts only exist
+    beside the landing page."""
+    js = {"Content-Type": "text/javascript"}
+    respx.get(f"{TARGET}main.js").respond(200, text="var main=1", headers=js)
+    respx.get(f"{TARGET}vendor/lib.js").respond(200, text="var lib=1", headers=js)
+    respx.route(host="app.example.com").respond(200, html=SHELL.format(base=""))
+    store = discover()
+    scripts = [p for p in paths(respx.calls) if p.endswith(".js")]
+    assert sorted(scripts) == ["/main.js", "/vendor/lib.js"]
+    assert store.js_wanted == 2 and store.js_failed == []
+    assert store.landing.soft_404 is False and store.pages[f"{TARGET}account"].soft_404
+    assert store.third_party_scripts == [(TARGET, "https://cdn.example.net/x.js")]
+
+
+@respx.mock
+def test_base_href_is_followed_on_the_same_host_only():
+    js = {"Content-Type": "text/javascript"}
+    app = respx.get(f"{TARGET}app/main.js").respond(200, text="var main=1", headers=js)
+    respx.get(TARGET).respond(200, html=SHELL.format(base='<base href="/app/">'))
+    respx.route(host="app.example.com").respond(404)
+    store = discover()
+    assert app.called and [p.url for p in store.js] == [f"{TARGET}app/main.js"]
+
+
+@respx.mock
+def test_an_off_host_base_sends_nothing_there():
+    other = respx.route(host="cdn.example.org").respond(200)
+    respx.get(TARGET).respond(
+        200, html=SHELL.format(base='<base href="https://cdn.example.org/app/">')
+    )
+    respx.route(host="app.example.com").respond(404)
+    store = discover()
+    assert not other.called and store.js_wanted == 0
+    # The browser loads these from the other host, so they count as third-party scripts.
+    assert (TARGET, "https://cdn.example.org/app/main.js") in store.third_party_scripts
+
+
+def test_base_url():
+    page = "https://app.example.com/a/b"
+    assert parse_html('<base href="../c/">').base_url(page) == "https://app.example.com/c/"
+    assert parse_html('<base target="_blank"><p>x</p>').base_url(page) == page
+    assert parse_html('<base href="javascript:x">').base_url(page) == page
+    first = parse_html('<base href="/one/"><base href="/two/">')
+    assert first.base_url(page) == "https://app.example.com/one/"

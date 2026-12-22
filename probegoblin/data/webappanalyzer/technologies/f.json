@@ -236,6 +236,25 @@
     "saas": true,
     "website": "https://www.faire.com"
   },
+  "FalakCart": {
+    "cats": [
+      6
+    ],
+    "cookies": {
+      "falakcart-session": ""
+    },
+    "description": "FalakCart is an ecommerce platform for creating and hosting online stores, primarily serving merchants in Saudi Arabia and the Gulf region.",
+    "dom": [
+      "falak-maintenance-alert",
+      "[data-falak-part]"
+    ],
+    "icon": "FalakCart.svg",
+    "meta": {
+      "generator": "^FalakCart$"
+    },
+    "saas": true,
+    "website": "https://falakcart.com"
+  },
   "FalguniThemes Nisarg": {
     "cats": [
       80
@@ -5000,6 +5019,21 @@
     ],
     "website": "https://www.friendbuy.com"
   },
+  "Friendica": {
+    "cats": [
+      2
+    ],
+    "description": "Friendica is a free, open-source decentralised social network server that federates with other servers over ActivityPub, diaspora* and OStatus.",
+    "headers": {
+      "X-Friendica-Version": "^([\\d.]+)\\;version:\\1"
+    },
+    "icon": "Friendica.png",
+    "meta": {
+      "generator": "^Friendica ([\\d.]+)\\;version:\\1"
+    },
+    "oss": true,
+    "website": "https://friendi.ca"
+  },
   "Friendly Analytics": {
     "cats": [
       10
@@ -5037,7 +5071,7 @@
     ],
     "website": "https://friendlycaptcha.com",
     "xhr": [
-      "api.friendlycaptcha.com"
+      "(?:^|\\.)api\\.friendlycaptcha\\.com$"
     ]
   },
   "Frill": {

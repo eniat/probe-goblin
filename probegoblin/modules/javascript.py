@@ -15,7 +15,7 @@ import httpx
 from probegoblin.core import browser as browser_stage
 from probegoblin.core import dnscheck, jsruntime
 from probegoblin.core.browser import BrowserData
-from probegoblin.core.context import TargetContext
+from probegoblin.core.context import TargetContext, Technology
 from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.http_client import RequestCapReachedError
 from probegoblin.core.models import (
@@ -30,9 +30,10 @@ from probegoblin.core.models import (
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import lookup, versions
 from probegoblin.intelligence.cache import IntelClient
+from probegoblin.intelligence.latest import release_page
 from probegoblin.intelligence.npm_registry import PackageInfo
+from probegoblin.modules import _banners, _retire
 from probegoblin.modules import _fingerprints as fingerprints
-from probegoblin.modules import _retire
 from probegoblin.modules._fingerprints import wappalyzer_package
 from probegoblin.output import markdown
 
@@ -47,6 +48,7 @@ MAX_DNS_HOSTS = 40
 # none for the library. A URL version is confirmed when the file itself holds it.
 URL_VERSION = "script URL"
 WAPPALYZER_JS = "Wappalyzer JS"
+BANNER = "file banner"
 CLEAN_VERSION = re.compile(r"^\d+(\.\d+)+(-[0-9A-Za-z.]+)?$")  # not "1.12.4.min"
 VERSION_CONTEXT = 24  # characters before a version found in a file, for its grep
 
@@ -64,7 +66,7 @@ class Evidence:
     """One sighting of a library version, kept so it can be checked again."""
 
     method: str  # runtime, version banner, code signature, file hash, CDN URL, script URL,
-    # Wappalyzer JS
+    # Wappalyzer JS, file banner, retire.js
     url: str  # the file, or for runtime the page as it ended up
     detail: str  # matched text, hash or URL; for runtime the expression
     page: str = ""  # page to load again: runtime page, or the page that loaded a script
@@ -92,6 +94,7 @@ class Problem:
     global_version: str | None = None  # the global copy's version, when this one is not it
     siblings: list[str] = field(default_factory=list)  # other copies not in the finding
     info: PackageInfo | None = None  # where latest came from, deprecation and successor
+    page: str | None = None  # where to get the latest release, for Fix
 
 
 @dataclass
@@ -140,8 +143,8 @@ class Library:
     runtime: dict[str, set[str]] = field(default_factory=dict)  # version -> expressions
     static: dict[str, set[str]] = field(default_factory=dict)  # version -> methods
     filename: set[str] = field(default_factory=set)
-    # version -> how: a filename, or Wappalyzer's script URL or JS property; only when the
-    # library has no runtime or static version of its own
+    # version -> how: the file's banner, a filename, or Wappalyzer's script URL or JS property;
+    # only when the library has no runtime or static version of its own
     candidates: dict[str, set[str]] = field(default_factory=dict)
     refuted: set[str] = field(default_factory=set)  # URL versions the file itself did not hold
     wappalyzer: str = ""  # Wappalyzer's name for it, to read its JS property again
@@ -192,6 +195,11 @@ def version_text(text: str, version: str) -> str | None:
     return (before + found.group(0)).lstrip()
 
 
+def _seen_itself(tech: Technology) -> bool:
+    """Detected on the site, not only implied by something else that was."""
+    return not (tech.sources and tech.sources[0].startswith("implied by"))
+
+
 def _key(npm: str | None, name: str) -> str:
     return (npm or name).lower()
 
@@ -239,6 +247,11 @@ class JSGoblin(Goblin):
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
         libs = self.collect(ctx)
+        reason = await self._retire_tool(ctx, libs)
+        if reason:
+            result.findings.append(
+                self.not_assessed(ctx.target, "retire.js second opinion", reason)
+            )
         if ctx.browser is None:
             result.findings.append(
                 self.not_assessed(ctx.target, "Runtime library detection", ctx.browser_reason)
@@ -248,9 +261,9 @@ class JSGoblin(Goblin):
         rows: list[list[str]] = []
         per_library: list[Finding] = []
         problems: list[Problem] = []
-        unknown: list[str] = []  # versioned by Wappalyzer, but no npm package to look up
+        unknown: list[str] = []  # a version from Wappalyzer or a banner, but no npm package
         for lib in sorted(libs.values(), key=lambda item: item.name.lower()):
-            if lib.npm is None and lib.wappalyzer and lib.confident_versions():
+            if lib.npm is None and lib.candidates:
                 unknown.extend(self._unlooked(ctx, lib, rows))
                 continue
             per_library.extend(self._assess(ctx, lib, intel, rows, problems))
@@ -259,8 +272,8 @@ class JSGoblin(Goblin):
                 self.not_assessed(
                     ctx.target,
                     "Library versions not looked up",
-                    "Wappalyzer's fingerprints versioned these, but ProbeGoblin does not know "
-                    "their npm package, so CVEs and the latest version were not checked: "
+                    "A version was found for these, but ProbeGoblin does not know their npm "
+                    "package, so CVEs and the latest version were not checked: "
                     + ", ".join(unknown),
                 )
             )
@@ -352,17 +365,8 @@ class JSGoblin(Goblin):
                             Evidence("runtime", page.final_url or page.url, expression, page.url),
                         )
 
-        # (file, text, raw bytes, page that loaded it in the browser)
-        sources: list[tuple[str, str, bytes | None, str]] = []
-        for page in ctx.store.js:
-            sources.append((page.final_url or page.url, page.text, page.body, ""))
+        sources = self._scripts(ctx)
         seen = {url for url, *_ in sources}
-        if ctx.browser is not None:
-            for script in ctx.browser.scripts:
-                # A script request answered with a login page or the app's catch-all page.
-                if script.url not in seen and not _looks_html(script.body):
-                    sources.append((script.url, script.body, None, script.page_url))
-                    seen.add(script.url)
         # Banners webpack moved out of bundles: the license file names each bundled library.
         licenses = [(p.final_url or p.url, p.text, None, "") for p in ctx.store.js_licenses]
         banners: dict[tuple[str, str], set[str]] = {}  # (library, file) -> versions in content
@@ -395,14 +399,87 @@ class JSGoblin(Goblin):
                 lib.static.setdefault(hit.version, set()).add(hit.method)
                 lib.files.setdefault(hit.version, url)
                 lib.add(hit.version, Evidence(hit.method, url, url, pages.get(url, "")))
-        self._candidates(ctx, libs, get, sources, pages)
+        own = {key for key, lib in libs.items() if lib.confident_versions()}
+        own |= self._banners(libs, get, sources + licenses, own)
+        self._candidates(ctx, libs, get, sources, pages, own)
         return libs
 
-    def _candidates(self, ctx: TargetContext, libs: dict[str, Library], get, sources, pages):
+    @staticmethod
+    def _scripts(ctx: TargetContext) -> list[tuple[str, str, bytes | None, str]]:
+        """Every script collected: (URL, text, raw bytes, page that loaded it in the browser)."""
+        sources: list[tuple[str, str, bytes | None, str]] = []
+        for page in ctx.store.js:
+            sources.append((page.final_url or page.url, page.text, page.body, ""))
+        seen = {url for url, *_ in sources}
+        if ctx.browser is not None:
+            for script in ctx.browser.scripts:
+                # A script request answered with a login page or the app's catch-all page.
+                if script.url not in seen and not _looks_html(script.body):
+                    sources.append((script.url, script.body, None, script.page_url))
+                    seen.add(script.url)
+        return sources
+
+    @staticmethod
+    def _banners(libs: dict[str, Library], get, files, own: set[str]) -> set[str]:
+        """Versions the files' own banners state, for libraries without a runtime or RetireJS
+        version. Returns the libraries that got one."""
+        read = [
+            (url, loaded_by, banner)
+            for url, text, _raw, loaded_by in files
+            for banner in _banners.read_banners(text)
+        ]
+        stated = [(url, b.display, b.version) for url, _, b in read if b.npm]
+        stated += [
+            (ev.url, lib.name, version)
+            for lib in libs.values()
+            for version, evidence in lib.evidence.items()
+            for ev in evidence
+        ]
+        found: set[str] = set()
+        for url, loaded_by, banner in read:
+            if banner.npm is None and any(
+                version == banner.version and (file == url or _banners.part_of(banner.name, name))
+                for file, name, version in stated
+            ):
+                continue  # a piece of a library that is already listed, such as a plugin file
+            lib = get(banner.npm, banner.display)
+            if lib.key in own:
+                continue
+            lib.present = True
+            lib.candidates.setdefault(banner.version, set()).add(BANNER)
+            lib.files.setdefault(banner.version, url)
+            lib.add(banner.version, Evidence(BANNER, url, banner.evidence, loaded_by))
+            found.add(lib.key)
+        return found
+
+    async def _retire_tool(self, ctx: TargetContext, libs: dict[str, Library]) -> str:
+        """Add what the retire command finds in the collected scripts. Returns why it did not
+        run, or an empty string."""
+        scripts = [(url, text) for url, text, _raw, _page in self._scripts(ctx)]
+        if not scripts:
+            return ""
+        hits, reason = await _retire.run_retire(scripts, ctx.settings.tool_limits.retire)
+        pages = {url: loaded_by for url, _, _, loaded_by in self._scripts(ctx)}
+        for hit in hits:
+            key = _key(hit.npm, hit.library)
+            lib = libs.setdefault(key, Library(key=key, name=hit.library, npm=hit.npm))
+            lib.present = True
+            same = [v for v in lib.confident_versions() if versions.compare(v, hit.version) == 0]
+            version = same[0] if same else hit.version
+            lib.static.setdefault(version, set()).add(_retire.TOOL_METHOD)
+            if not same:
+                lib.files.setdefault(version, hit.source)
+                evidence = Evidence(
+                    _retire.TOOL_METHOD, hit.source, version, pages.get(hit.source, "")
+                )
+                lib.add(version, evidence)
+        return reason
+
+    def _candidates(self, ctx: TargetContext, libs: dict[str, Library], get, sources, pages, own):
         """Versions for libraries JSGoblin's own rules found no version for: one in the
         script's filename, or one Wappalyzer's fingerprints read from a script URL or a JS
-        property. Each is checked again in verify like any other version."""
-        own = {key for key, lib in libs.items() if lib.confident_versions()}
+        property. Each is checked again in verify like any other version. A library Wappalyzer
+        names without any version is listed too, as version unknown."""
         for lib in libs.values():
             if lib.key in own:
                 continue
@@ -412,8 +489,10 @@ class JSGoblin(Goblin):
                 lib.add(version, Evidence(URL_VERSION, url, url, pages.get(url, "")))
         scripts = [(loaded_by or ctx.target, url) for url, _, _, loaded_by in sources]
         scripts += list(ctx.store.third_party_scripts)
-        for page_url, info in ctx.store.html.items():
-            scripts += [(page_url, urljoin(page_url, s.src)) for s in info.scripts]
+        for page in ctx.store.html_pages():  # never a catch-all page: its paths are wrong
+            info = ctx.store.info(page)
+            base = ctx.store.base_url(page)
+            scripts += [(page.url, urljoin(base, s.src)) for s in info.scripts] if info else []
         properties = []
         if ctx.browser is not None:
             properties = [
@@ -436,6 +515,27 @@ class JSGoblin(Goblin):
                 chain = seen.method.removeprefix("JS ")
                 lib.sources.setdefault(seen.version, seen.page)
                 lib.add(seen.version, Evidence(WAPPALYZER_JS, seen.page, chain, seen.page))
+        for name in self._detected(ctx):
+            npm, display = wappalyzer_package(name, "")
+            if any(lib.wappalyzer == name for lib in libs.values()):
+                continue
+            lib = get(npm, display)
+            lib.present = True
+            lib.wappalyzer = lib.wappalyzer or name
+            found = fingerprints.script_for(name, scripts)
+            if found and not lib.files:
+                lib.files[""] = found[1]
+
+    @staticmethod
+    def _detected(ctx: TargetContext) -> list[str]:
+        """JavaScript libraries Wappalyzer's fingerprints detect, with or without a version:
+        TechnologyGoblin's list when it ran, else the same rules run here."""
+        if "TechnologyGoblin" in ctx.results:
+            names = [t.name for t in ctx.tech if _seen_itself(t)]
+        else:
+            ev = fingerprints.collect(ctx.store, ctx.browser)
+            names = [d.name for d in fingerprints.match(ev, fingerprints.all_libraries())[0]]
+        return [name for name in names if fingerprints.is_script_library(name)]
 
     # Second look: every version is checked again the way its reproduce step does it.
 
@@ -549,6 +649,26 @@ class JSGoblin(Goblin):
                 else:
                     notes.append(f"Version is from the script URL only; {ev.url} does not hold it")
                     refuted += 1
+                continue
+            if ev.method == BANNER:
+                again_read = [
+                    b for b in _banners.read_banners(body[0]) if _key(b.npm, b.display) == lib.key
+                ]
+                stated = [b for b in again_read if b.version == version]
+                if stated:
+                    good.append(f"File banner found again: {stated[0].evidence}")
+                    ev.fresh = stated[0].evidence
+                else:
+                    changed = f" (it now says {again_read[0].version})" if again_read else ""
+                    notes.append(f"File banner not found again in {ev.url}{changed}")
+                continue
+            if ev.method == _retire.TOOL_METHOD:
+                text = version_text(body[0], version)
+                if text:
+                    good.append(f"The file still holds the version retire.js read: {text}")
+                    ev.fresh = text
+                else:
+                    notes.append(f"retire.js read the version, but {ev.url} does not spell it out")
                 continue
             hits = [
                 h for h in _retire.scan_content(ev.url, *body) if _key(h.npm, h.library) == lib.key
@@ -707,6 +827,7 @@ class JSGoblin(Goblin):
             )
             for problem in problems[before:] if problems is not None else []:
                 problem.info = info
+                problem.page = release_page(lib.npm)
         if problems is not None and disagree:
             self._locate(ctx, lib, detected, problems[first_problem:])
         return out
@@ -810,6 +931,8 @@ class JSGoblin(Goblin):
         problems: list[Problem] | None = None,
     ) -> list[Finding]:
         reproduce = self._reproduce(ctx, lib, version, source)
+        page = release_page(lib.npm)
+        where = f"\nLatest release: {page}" if page else ""
         method = lib.method(version)
         out: list[Finding] = []
         confirmed = check is None or check.confirmed
@@ -893,7 +1016,8 @@ class JSGoblin(Goblin):
                         + (f" (latest {latest})." if latest else ".")
                         if target
                         else f"Upgrade {lib.name} to a fixed release."
-                    ),
+                    )
+                    + where,
                     reproduce=reproduce,
                     manual_steps=([] if confirmed else [confirm_step])
                     + [
@@ -941,7 +1065,7 @@ class JSGoblin(Goblin):
                     + (f"; {eol}" if eol else "")
                     + "".join(f"\n{line}" for line in seen),
                     why_it_matters=why,
-                    remediation=f"Plan an upgrade to {latest}." if latest else None,
+                    remediation=f"Plan an upgrade to {latest}.{where}" if latest else None,
                     reproduce=reproduce,
                     manual_steps=[] if status != Status.MANUAL_CHECK else [confirm_step],
                 )
@@ -1045,6 +1169,8 @@ class JSGoblin(Goblin):
                 fixes.append(f"{p.name}: plan an upgrade to {_latest_text(p.info, p.latest)}")
             else:
                 fixes.append(f"{p.name}: move to a supported release")
+            if p.page:
+                fixes[-1] += f", see {p.page}"
             files = [c for c in p.reproduce if c.startswith("curl")]
             reproduce.append((files or p.reproduce)[0])
         why = (
@@ -1138,8 +1264,9 @@ class JSGoblin(Goblin):
         refs = list(ctx.store.third_party_scripts)
         for page in getattr(ctx.browser, "pages", None) or []:
             if page.dom:
-                base = page.final_url or page.url
-                refs += [(base, s.src) for s in parse_html(page.dom).scripts]
+                info = parse_html(page.dom)
+                base = info.base_url(page.final_url or page.url)
+                refs += [(base, s.src) for s in info.scripts]
         for page_url, src in refs:
             try:
                 url = httpx.URL(page_url).join(src)
@@ -1261,7 +1388,7 @@ class JSGoblin(Goblin):
                 continue
             for script in info.scripts:
                 try:
-                    url = httpx.URL(page.final_url or page.url).join(script.src)
+                    url = httpx.URL(ctx.store.base_url(page)).join(script.src)
                 except (httpx.InvalidURL, ValueError):
                     continue
                 if url.scheme not in ("http", "https") or ctx.client.scope.is_target(url):

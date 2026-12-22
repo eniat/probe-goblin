@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 FORM_TEXT_LIMIT = 4000
 SOURCE_MAP_RE = re.compile(r"[#@]\s*sourceMappingURL\s*=\s*([^\s'\"*]+)")
@@ -45,6 +46,17 @@ class HtmlInfo:
     urls: list[str] = field(default_factory=list)
     source_maps: list[str] = field(default_factory=list)
     resources: list[tuple[str, str]] = field(default_factory=list)  # (kind, url)
+    base_href: str | None = None  # the first <base href>, as written
+
+    def base_url(self, page_url: str) -> str:
+        """What the page's relative links and scripts resolve against."""
+        if not self.base_href:
+            return page_url
+        try:
+            joined = urljoin(page_url, self.base_href)
+        except ValueError:
+            return page_url
+        return joined if joined.lower().startswith(("http://", "https://")) else page_url
 
     def meta_content(self, name: str) -> list[str]:
         name = name.lower()
@@ -116,6 +128,9 @@ class _Parser(HTMLParser):
                 info.resources.append((kind, ref))
         if tag == "title":
             self._in_title = True
+        elif tag == "base":
+            if a.get("href", "").strip() and info.base_href is None:
+                info.base_href = a["href"].strip()
         elif tag == "script":
             if a.get("src"):
                 info.scripts.append(

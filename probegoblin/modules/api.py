@@ -71,7 +71,10 @@ class APIGoblin(Goblin):
         return [
             p
             for p in ctx.store.all_pages()
-            if p.status is not None and not p.soft_404 and p.status != 404 and p.url in wanted
+            if p.status is not None
+            and not p.soft_404
+            and p.status != 404
+            and (p.url in wanted or (p.source == "url_list" and "api_docs" in p.tags))
         ]
 
     async def run(self, ctx: TargetContext) -> ModuleResult:

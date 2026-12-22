@@ -5,12 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 from probegoblin.core import datafiles
+from probegoblin.core.external import find_tool, run_tool
 
 VERSION = r"[0-9][0-9.a-z_\-]+"
+VERSION_MARK = "§§version§§"
+# A version that must end a certain way: (§§version§§)(?<=X). Python only takes a lookbehind of
+# fixed width, so it is written as a version that ends in X instead.
+VERSION_ENDING = re.compile(re.escape(f"({VERSION_MARK})(?<=") + r"((?:[^()\\]|\\.)*)\)")
 # Whole files: vendor bundles concatenate many libraries, often well past the first few
 # hundred KB. Fetches are already capped at max_js_bytes (5 MB by default).
 MAX_SCAN_CHARS = 8 * 1024 * 1024
@@ -77,10 +84,32 @@ class Rule:
 
 
 def _compile(pattern: str) -> re.Pattern | None:
+    """The pattern in Python's syntax, or None when it cannot be written that way."""
+    pattern = VERSION_ENDING.sub(lambda m: rf"((?=[0-9])[0-9.a-z_\-]*?{m.group(1)})", pattern)
     try:
-        return re.compile(pattern.replace("§§version§§", VERSION))
+        return re.compile(pattern.replace(VERSION_MARK, VERSION))
     except re.error:
         return None
+
+
+def uncompiled(data: dict) -> list[str]:
+    """Libraries with a pattern Python cannot run, so `probegoblin update` can say so."""
+    out = []
+    for library, entry in data.items():
+        extractors = entry.get("extractors", {})
+        patterns = [
+            p for kind in ("uri", "filename", "filecontent") for p in extractors.get(kind, [])
+        ]
+        for spec in extractors.get("filecontentreplace", []):
+            match = REPLACE_SPEC.fullmatch(spec)
+            patterns.append(match.group(1) if match else "(")
+        if any(_compile(p) is None for p in patterns):
+            out.append(library)
+    return out
+
+
+# Format: /regex/replacement/
+REPLACE_SPEC = re.compile(r"/(.*)/(.*)/")
 
 
 @lru_cache(maxsize=1)
@@ -99,8 +128,7 @@ def rules() -> tuple[list[Rule], dict[str, tuple[str, str | None, str]]]:
                 if compiled:
                     out.append(Rule(library, npm, kind, compiled))
         for spec in extractors.get("filecontentreplace", []):
-            # Format: /regex/replacement/
-            match = re.fullmatch(r"/(.*)/(.*)/", spec)
+            match = REPLACE_SPEC.fullmatch(spec)
             if match:
                 compiled = _compile(match.group(1))
                 if compiled:
@@ -108,6 +136,12 @@ def rules() -> tuple[list[Rule], dict[str, tuple[str, str | None, str]]]:
         for digest, version in (extractors.get("hashes") or {}).items():
             hashes[digest] = (library, npm, version)
     return out, hashes
+
+
+def npm_name(library: str) -> str | None:
+    """npm package of a library RetireJS names, or None when it has none."""
+    known = next((rule for rule in rules()[0] if rule.library == library), None)
+    return known.npm if known else NPM_NAMES.get(library, library)
 
 
 def validate(text: str) -> None:
@@ -236,3 +270,60 @@ def vulnerabilities(npm: str, version: str) -> list:
                 )
             )
     return found
+
+
+# The retire command, when it is installed: a second opinion that also reads minified code.
+
+TOOL_METHOD = "retire.js"
+VULNERABLE_EXIT = 13  # retire's exit code for "vulnerable libraries found", not a failure
+
+
+def parse_tool(text: str, urls: dict[str, str]) -> list[StaticHit]:
+    """retire's JSON report as hits. urls: file name in the scanned folder -> script URL."""
+    data = json.loads(text)
+    files = data.get("data", []) if isinstance(data, dict) else data
+    hits: dict[tuple[str, str, str], StaticHit] = {}
+    for file in files:
+        url = urls.get(re.split(r"[\\/]", str(file.get("file", "")))[-1])
+        for item in file.get("results", []) if url else []:
+            library, version = str(item.get("component", "")), str(item.get("version", ""))
+            if not library or not version or url is None:
+                continue
+            npm = item.get("npmname") or npm_name(library)
+            hits.setdefault(
+                (url, npm or library, version), StaticHit(library, npm, version, TOOL_METHOD, url)
+            )
+    return list(hits.values())
+
+
+async def run_retire(scripts: list[tuple[str, str]], limit: int) -> tuple[list[StaticHit], str]:
+    """Scan (URL, text) scripts with the retire command. Returns the hits, and why there are
+    none when it did not run. The files get neutral names, so only content is matched."""
+    path = find_tool("retire")
+    if path is None:
+        return [], "retire not installed (npm install -g retire)"
+    with tempfile.TemporaryDirectory(prefix="probegoblin-") as tmp:
+        folder, report = Path(tmp) / "scripts", Path(tmp) / "retire.json"
+        folder.mkdir()
+        urls = {}
+        for number, (url, text) in enumerate(scripts, start=1):
+            name = f"script-{number:03d}.js"
+            (folder / name).write_text(text, "utf-8", errors="replace")
+            urls[name] = url
+        argv = [path, "--deep", "--verbose", "--jspath", str(folder)]
+        argv += ["--outputformat", "json", "--outputpath", str(report)]
+        try:
+            run = await run_tool(argv, limit)
+        except OSError as exc:
+            return [], f"retire failed to start: {exc}"
+        if run.timed_out:
+            return [], f"retire timed out after {limit} seconds"
+        try:
+            hits = parse_tool(report.read_text("utf-8"), urls)
+        except (OSError, ValueError, AttributeError):
+            lines = (run.stderr + "\n" + run.stdout).strip().splitlines()
+            detail = f": {lines[0][:160]}" if lines else ""
+            return [], f"retire exited with code {run.returncode} and no report{detail}"
+        if run.returncode not in (0, VULNERABLE_EXIT) and not hits:
+            return [], f"retire exited with code {run.returncode}"
+        return hits, ""

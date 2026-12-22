@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 
@@ -61,6 +62,14 @@ DISCLOSURE_PATHS = [
     "/security.txt",
     "/backup.zip",
     "/site.zip",
+    "/metrics",
+    "/.svn/wc.db",
+    "/.hg/requires",
+    "/debug/pprof/",
+    "/composer.lock",
+    "/package.json",
+    "/docker-compose.yml",
+    "/Dockerfile",
 ]
 
 # URLs matching these words are never requested, so a supplied session is not ended
@@ -80,10 +89,71 @@ UNSAFE_URL_WORDS = [
 ]
 
 
+# Words that make an endpoint found in client code an action, so --endpoints leaves it alone.
+# Whole words of the path: "pay" matches /api/pay and /api/payNow, not /api/payments.
+ENDPOINT_ACTION_WORDS = [
+    "apply",
+    "reset",
+    "send",
+    "create",
+    "update",
+    "cancel",
+    "approve",
+    "pay",
+    "run",
+    "add",
+    "edit",
+    "save",
+    "set",
+    "change",
+    "insert",
+    "submit",
+    "confirm",
+    "reject",
+    "activate",
+    "deactivate",
+    "enable",
+    "disable",
+    "revoke",
+    "grant",
+    "invite",
+    "execute",
+    "exec",
+    "trigger",
+    "start",
+    "stop",
+    "restart",
+    "shutdown",
+    "clear",
+    "purge",
+    "flush",
+    "drop",
+    "import",
+    "upload",
+    "publish",
+    "deploy",
+    "sync",
+    "generate",
+    "regenerate",
+    "rotate",
+    "refund",
+    "transfer",
+    "withdraw",
+    "purchase",
+    "checkout",
+    "redeem",
+    "vote",
+]
+
+# Header names that carry a session or key, so a response fetched with one is not anonymous.
+CREDENTIAL_HEADER = re.compile(r"auth|cookie|token|session|secret|credential|jwt|api-?key", re.I)
+
+
 class ToolLimits(BaseModel):
     testssl: int = 900
     wafw00f: int = 120
     whatweb: int = 60
+    retire: int = 60
 
 
 class Settings(BaseModel):
@@ -95,6 +165,8 @@ class Settings(BaseModel):
     max_js_bytes: int = 5 * 1024 * 1024
     max_js_files: int = 30
     max_robots_urls: int = 20
+    max_urls: int = 30  # pages requested from a --urls file
+    max_endpoints: int = 20  # endpoints requested with --endpoints
     max_redirects: int = 5
     blocked_threshold: int = 5
     browser_page_limit: int = 8
@@ -104,6 +176,7 @@ class Settings(BaseModel):
     api_paths: list[str] = Field(default_factory=lambda: list(API_PATHS))
     disclosure_paths: list[str] = Field(default_factory=lambda: list(DISCLOSURE_PATHS))
     unsafe_url_words: list[str] = Field(default_factory=lambda: list(UNSAFE_URL_WORDS))
+    endpoint_action_words: list[str] = Field(default_factory=lambda: list(ENDPOINT_ACTION_WORDS))
     tool_limits: ToolLimits = Field(default_factory=ToolLimits)
 
     # Runtime only, never read from a file.
@@ -114,6 +187,20 @@ class Settings(BaseModel):
     verbose: bool = Field(default=False, exclude=True)
     login: list[str] = Field(default_factory=list, exclude=True)  # paths or full URLs
     proxy: str | None = Field(default=None, exclude=True)
+    url_list: list[str] = Field(default_factory=list, exclude=True)  # from --urls
+    endpoints: bool = Field(default=False, exclude=True)
+    testssl_json: Path | None = Field(default=None, exclude=True)  # folder for testssl's JSON
+
+    def unsafe_url(self, url: httpx.URL) -> bool:
+        """The path or query holds a word from unsafe_url_words."""
+        lowered = (url.path + "?" + (url.query.decode() if url.query else "")).lower()
+        return any(word in lowered for word in self.unsafe_url_words)
+
+    @property
+    def credentialed(self) -> bool:
+        """Normal requests carry a session or key, from --cookie, --header or extra_headers."""
+        names = [*self.headers, *self.extra_headers]
+        return bool(self.cookie) or any(CREDENTIAL_HEADER.search(name) for name in names)
 
     def login_urls(self, target: str) -> list[str]:
         """--login values that apply to this target: paths on every target, full URLs only on

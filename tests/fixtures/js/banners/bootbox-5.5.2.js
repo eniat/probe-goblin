@@ -1,0 +1,8 @@
+/*! @preserve
+ * bootbox.js
+ * version: 5.5.2
+ * author: Nick Payne <nick@kurai.co.uk>
+ * license: MIT
+ * http://bootboxjs.com/
+ */
+!function(){"use strict"}();

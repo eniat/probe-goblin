@@ -19,6 +19,7 @@ from probegoblin.core.http_client import (
     TargetBlockedError,
 )
 from probegoblin.core.models import Page
+from probegoblin.core.urllist import pick_urls
 
 STATIC_EXT = re.compile(
     r"\.(js|mjs|css|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot|map|mp4|webm|pdf)$", re.I
@@ -31,9 +32,21 @@ LICENSE_REF = re.compile(r"For license information please see ([\w.\-/]+\.LICENS
 COMPARE_BYTES = 16384
 
 
-def estimate_requests(settings: Settings) -> int:
-    """Upper bound of requests the page store can send, before redirects."""
+# Pages of a --urls file that are an API call or a page about the user's own account, by path.
+# Wider than tag_page, which also sees guessed paths and robots.txt entries.
+LISTED_API = re.compile(r"(^|/)(api|rest|rpc|ajax|graphql|v\d+)(/|$)", re.I)
+LISTED_ACCOUNT = re.compile(
+    r"(^|/)(accounts?|my-?account|my[-_]\w+|profile|settings|preferences|dashboard|billing|"
+    r"users?|me|orders?)(/|$|\.)",
+    re.I,
+)
+
+
+def estimate_requests(settings: Settings, listed_urls: int = 0) -> int:
+    """Upper bound of requests the page store can send, before redirects. listed_urls is how
+    many pages of a --urls file apply to the target."""
     fixed = 1 + 3 + 2 + len(settings.known_paths) + len(settings.login) + 1 + MAX_CHILD_SITEMAPS
+    fixed += listed_urls
     return fixed + settings.max_robots_urls + settings.max_js_files + MAX_LICENSE_FILES
 
 
@@ -81,6 +94,12 @@ class PageStore:
 
     def info(self, page: Page) -> HtmlInfo | None:
         return self.html.get(page.url)
+
+    def base_url(self, page: Page) -> str:
+        """What the page's relative links resolve against: its <base href>, else its URL."""
+        url = page.final_url or page.url
+        info = self.html.get(page.url)
+        return info.base_url(url) if info else url
 
     def is_soft_404(self, page: Page) -> bool:
         if page.status is None or page.status == 404:
@@ -151,6 +170,8 @@ class Discovery:
         self.target = target
         self.base = httpx.URL(target)
         self.store = PageStore(target=target)
+        self.listed = pick_urls(settings, target)
+        self._compared: set[str] = set()  # pages already compared with the baselines
 
     def absolute(self, ref: str, base: str | None = None) -> httpx.URL | None:
         ref = ref.strip()
@@ -165,8 +186,7 @@ class Discovery:
         return self.client.scope.is_target(url)
 
     def unsafe(self, url: httpx.URL) -> bool:
-        lowered = (url.path + "?" + (url.query.decode() if url.query else "")).lower()
-        return any(word in lowered for word in self.settings.unsafe_url_words)
+        return self.settings.unsafe_url(url)
 
     async def get(self, url: str | httpx.URL, source: str, **kwargs) -> Page | None:
         key = str(url)
@@ -234,6 +254,9 @@ class Discovery:
         store.robots = robots
         await self._sitemaps(robots, sitemap)
         await self._robots_urls()
+        await self.gather([(url, "url_list") for url in self.listed.pages])
+        store.skipped += [url for url in self.listed.unsafe if url not in store.skipped]
+        self._mark_soft_404()
         self._parse_html_pages()
         await self._favicon()
         await self._javascript()
@@ -319,8 +342,9 @@ class Discovery:
             if page.status is not None and page.is_html and page.body:
                 info = parse_html(page.text)
                 store.html[page.url] = info
+                base = store.base_url(page)
                 for ref in info.urls:
-                    url = self.absolute(ref, page.final_url)
+                    url = self.absolute(ref, base)
                     if url is not None and url.query:
                         for name, _ in parse_qsl(url.query.decode(), keep_blank_values=True):
                             entry = (page.url, str(url), name)
@@ -332,9 +356,9 @@ class Discovery:
         ref = "/favicon.ico"
         info = store.html.get(store.landing.url) if store.landing else None
         base = store.landing.final_url if store.landing else None
-        if info:
+        if info and store.landing:
             for href in info.icon_hrefs:
-                url = self.absolute(href, base)
+                url = self.absolute(href, store.base_url(store.landing))
                 if url is not None and self.same_host(url):
                     ref = str(url)
                     break
@@ -350,11 +374,15 @@ class Discovery:
         wanted: list[str] = []
         for page in list(store.pages.values()):
             info = store.html.get(page.url)
-            if info is None or not page.ok:
+            # A catch-all page (soft 404, so not ok) or a not-found baseline: its relative
+            # scripts would resolve under a path that does not exist, and the landing page has
+            # the real ones.
+            if info is None or not page.ok or page.source == "baseline":
                 continue
+            base = store.base_url(page)
             refs = [s.src for s in info.scripts] + info.modulepreloads
             for ref in refs:
-                url = self.absolute(ref, page.final_url)
+                url = self.absolute(ref, base)
                 if url is None:
                     continue
                 if not self.same_host(url):
@@ -365,9 +393,10 @@ class Discovery:
                 if key not in wanted and key not in store.pages:
                     wanted.append(key)
             for ref in info.source_maps:
-                url = self.absolute(ref, page.final_url)
+                url = self.absolute(ref, base)
                 if url is not None and str(url) not in store.source_maps:
                     store.source_maps.append(str(url))
+        wanted += [u for u in self.listed.scripts if u not in wanted and u not in store.pages]
         store.js_wanted = len(wanted)
         wanted = wanted[: self.settings.max_js_files]
         pages = await self.gather(
@@ -403,16 +432,31 @@ class Discovery:
         store.js_licenses = [p for p in found if p is not None and p.ok and not p.is_html]
         store.js_done = True
 
+    def _mark_soft_404(self) -> None:
+        """Flag the catch-all pages. Called before scripts are collected, then for the rest."""
+        for page in self.store.pages.values():
+            if page.source in ("baseline", "landing") or page.url in self._compared:
+                continue
+            self._compared.add(page.url)
+            page.soft_404 = self.store.is_soft_404(page)
+
     def _finalise(self) -> None:
         store = self.store
+        self._mark_soft_404()
         for page in store.pages.values():
             if page.source in ("baseline", "landing"):
                 continue
-            page.soft_404 = store.is_soft_404(page)
             info = store.html.get(page.url)
             if info is None and page.status is not None and page.is_html and page.body:
                 info = parse_html(page.text)
                 store.html[page.url] = info
-            page.tags |= tag_page(page, info)
+            # A script's license file is not an API page because it sits under /api-docs/.
+            page.tags |= {"static"} if page.source == "js_license" else tag_page(page, info)
             if page.source == "login_option" and page.status is not None:
                 page.tags = (page.tags - {"other", "account"}) | {"login"}
+            if page.source == "url_list" and page.tags == {"other"}:
+                path = urlsplit(page.final_url or page.url).path
+                if page.content_type.endswith("json") or LISTED_API.search(path):
+                    page.tags = {"api_docs"}
+                elif LISTED_ACCOUNT.search(path):
+                    page.tags = {"account"}

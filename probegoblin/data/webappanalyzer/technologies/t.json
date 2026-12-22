@@ -4283,7 +4283,7 @@
     ],
     "saas": true,
     "scriptSrc": [
-      "\\.tinybird.co/js/index\\.js"
+      "\\.tinybird\\.co/js/index\\.js"
     ],
     "website": "https://www.tinybird.co/"
   },
@@ -7454,7 +7454,7 @@
       "generator": "Typecho( [\\d.]+)?\\;version:\\1"
     },
     "url": [
-      "/admin/login\\.php?referer=http%3A%2F%2F"
+      "/admin/login\\.php\\?referer=https?%3A%2F%2F"
     ],
     "website": "https://typecho.org/"
   },

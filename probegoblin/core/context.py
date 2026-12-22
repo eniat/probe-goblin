@@ -84,8 +84,8 @@ class TargetContext:
             args.append(f"-H '{name}: <value>'")
         return args
 
-    def curl(self, url: str, *flags: str) -> str:
-        parts = ["curl", *flags, *self.cookie_placeholder()]
+    def curl(self, url: str, *flags: str, auth: bool = True) -> str:
+        parts = ["curl", *flags, *(self.cookie_placeholder() if auth else [])]
         if self.settings.pinned_ip:
             port = self.port
             parts.append(f"--resolve '{self.host}:{port}:{self.settings.pinned_ip}'")

@@ -397,3 +397,22 @@ def test_github_tag_pages_stop_at_the_cap(client):
     route.side_effect = tag_pages([full] * 40)
     assert run(latest.info(client, "mootools", "1.0.0")).latest == "1.0.99"
     assert route.call_count == latest.MAX_TAG_PAGES
+
+
+@pytest.mark.parametrize(
+    ("package", "page"),
+    [
+        ("jquery", "https://www.npmjs.com/package/jquery"),
+        ("@popperjs/core", "https://www.npmjs.com/package/@popperjs/core"),
+        ("popper.js", "https://www.npmjs.com/package/@popperjs/core"),  # what replaced it
+        ("ckeditor", "https://www.npmjs.com/package/ckeditor4"),  # renamed
+        ("mootools", "https://github.com/mootools/mootools-core/tags"),
+        ("xlsx", "https://cdn.sheetjs.com/"),
+        ("pendo", None),
+        (None, None),
+    ],
+)
+def test_release_page(package, page):
+    from probegoblin.intelligence import latest
+
+    assert latest.release_page(package) == page

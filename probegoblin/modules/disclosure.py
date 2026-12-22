@@ -14,13 +14,18 @@ import httpx
 
 from probegoblin.core import datafiles
 from probegoblin.core.context import TargetContext
-from probegoblin.core.findings import merge_across_pages
 from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 from probegoblin.core.secrets import redact_text
+from probegoblin.modules._errors import error_findings, one_per_title
 
 READ_BYTES = 4096
+# Files that need more than the first 4 KB to be recognised, or to find a password in them.
+LONG_READ_BYTES = 64 * 1024
+LONG_READS = ("package_json", "composer_lock", "docker_compose")
+# An overlong or truncated UTF-8 sequence: frameworks that decode it badly show a debug page.
+MALFORMED_PATH = "/%c0"
 MAP_BYTES = 1024
 MAX_SOURCE_MAPS = 10
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]{1,})\s*=(.*)$", re.M)
@@ -349,6 +354,198 @@ def c_laravel_log(page: Page) -> Check | None:
     return None
 
 
+def c_metrics(page: Page) -> Check | None:
+    names = re.findall(r"^# (?:HELP|TYPE) ([a-zA-Z_:][\w:]*) \S", _text(page), re.M)
+    if names and not page.is_html:
+        shown = list(dict.fromkeys(names))
+        return Check(
+            "Prometheus metrics exposed",
+            Status.LOW,
+            "Metrics reveal internal route names, versions, traffic and user counts.",
+            "Serve /metrics on an internal port, or restrict it to the monitoring system.",
+            f"{len(shown)} metrics in the first 4 KB: {', '.join(shown[:8])}",
+        )
+    return None
+
+
+def c_svn(page: Page) -> Check | None:
+    if page.body.startswith(b"SQLite format 3\x00"):
+        return Check(
+            "Subversion repository exposed",
+            Status.MEDIUM,
+            "wc.db lists every file in the working copy, and .svn/pristine usually serves "
+            "their source.",
+            "Block access to /.svn at the web server and remove it from the web root.",
+            "SQLite 3 header confirmed (first 4 KB read only)",
+        )
+    return None
+
+
+# Requirements Mercurial writes to .hg/requires, one per line.
+HG_REQUIREMENTS = {
+    "revlogv1",
+    "revlogv2",
+    "store",
+    "fncache",
+    "dotencode",
+    "generaldelta",
+    "sparserevlog",
+    "share-safe",
+    "dirstate-v2",
+    "persistent-nodemap",
+}
+
+
+def c_hg(page: Page) -> Check | None:
+    lines = [line.strip() for line in _text(page).splitlines() if line.strip()]
+    plain = all(re.fullmatch(r"[\w.+-]+(=\S*)?", line) for line in lines)
+    if lines and plain and HG_REQUIREMENTS & set(lines):
+        return Check(
+            "Mercurial repository exposed",
+            Status.MEDIUM,
+            "The .hg directory is served, so source code and history can usually be rebuilt.",
+            "Block access to /.hg at the web server and remove it from the web root.",
+            f"Requirements: {', '.join(lines[:10])}",
+        )
+    return None
+
+
+def c_pprof(page: Page) -> Check | None:
+    text = _text(page)
+    if "/debug/pprof/" in text and "goroutine" in text and "heap" in text:
+        return Check(
+            "Go pprof debug endpoint exposed",
+            Status.MEDIUM,
+            "Profiles show source paths, command line arguments and memory, and a CPU profile "
+            "can be requested repeatedly to slow the server.",
+            "Do not import net/http/pprof on the public server, or bind it to localhost.",
+            "Profile index with goroutine and heap profiles",
+        )
+    return None
+
+
+def json_prefix(page: Page) -> dict:
+    """The top-level members of a JSON object, up to where the read stopped, so a file longer
+    than the read limit is still checked as JSON. Empty when it is not a JSON object."""
+    data = _json(page)
+    if data is not None:
+        return data if isinstance(data, dict) else {}
+    text = _text(page).lstrip("\ufeff \r\n\t")
+    if not page.truncated or not text.startswith("{"):
+        return {}
+    decoder = json.JSONDecoder()
+    found: dict = {}
+    index = 1
+    try:
+        while True:
+            index += len(text[index:]) - len(text[index:].lstrip(" \r\n\t,"))
+            key, index = decoder.raw_decode(text, index)
+            index = text.index(":", index) + 1
+            index += len(text[index:]) - len(text[index:].lstrip())
+            found[key] = None  # the key is there even when its value was cut off
+            found[key], index = decoder.raw_decode(text, index)
+    except (ValueError, TypeError):
+        return found
+
+
+def c_composer_lock(page: Page) -> Check | None:
+    data = json_prefix(page)
+    if "packages" in data and ("content-hash" in data or "hash" in data):
+        packages = data["packages"] if isinstance(data["packages"], list) else []
+        return Check(
+            "composer.lock exposed",
+            Status.LOW,
+            "Lists every PHP dependency with its exact version, ready to match against known "
+            "vulnerabilities.",
+            "Serve only the public directory, or block composer.lock at the web server.",
+            f"{len(packages)} packages with versions" if packages else "Package list confirmed",
+        )
+    return None
+
+
+def c_package_json(page: Page) -> Check | None:
+    data = json_prefix(page)
+    parts = [k for k in ("dependencies", "devDependencies", "scripts") if data.get(k)]
+    if ("name" in data or "version" in data) and parts:
+        label = " ".join(str(data[k]) for k in ("name", "version") if data.get(k))
+        counts = ", ".join(f"{len(data[k])} {k}" if isinstance(data[k], dict) else k for k in parts)
+        return Check(
+            "package.json exposed",
+            Status.LOW,
+            "Lists the application's Node.js dependencies, versions and scripts, ready to match "
+            "against known vulnerabilities.",
+            "Serve only the built files, not the project directory.",
+            f"{label or 'unnamed'}: {counts}",
+        )
+    return None
+
+
+COMPOSE_SERVICES = re.compile(r"^services:\s*(#.*)?$", re.M)
+COMPOSE_KEYS = re.compile(r"^\s+(image|build|ports|environment|volumes|container_name):", re.M)
+# A password or key written out: not a ${VARIABLE}, a _FILE path or an on/off switch.
+COMPOSE_SECRET = re.compile(
+    r"^[ \t]*-?[ \t]*[\"']?([\w.-]*(?:PASSWORD|PASSWD|(?<![A-Z])PASS(?![A-Z])|SECRET|TOKEN|"
+    r"API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)(?:[_-](?!FILE)\w+)?)[\"']?[ \t]*[:=][ \t]*"
+    r"[\"']?([^\s\"'#]+)",
+    re.I | re.M,
+)
+SETTING_NAME = re.compile(r"expir|ttl|length|timeout|lifetime|_url$|algorithm", re.I)
+COMPOSE_URL_LOGIN = re.compile(r"\b\w[\w+.-]*://[^\s:/@]+:([^\s:/@$]+)@")
+NOT_A_SECRET = re.compile(r"^(\$\{?\w+\}?|\$\{\w+:?\?.*|true|false|yes|no|on|off|null|\d)$", re.I)
+
+
+def c_docker_compose(page: Page) -> Check | None:
+    text = _text(page)
+    if page.is_html or not (COMPOSE_SERVICES.search(text) and COMPOSE_KEYS.search(text)):
+        return None
+    secrets = [
+        f"{name}={_hide(value)}"
+        for name, value in COMPOSE_SECRET.findall(text)
+        if not NOT_A_SECRET.match(value) and not SETTING_NAME.search(name)
+    ]
+    secrets += [f"password in a URL {_hide(v)}" for v in COMPOSE_URL_LOGIN.findall(text)]
+    secrets = list(dict.fromkeys(secrets))
+    images = list(dict.fromkeys(re.findall(r"^\s+image:\s*[\"']?([^\s\"']+)", text, re.M)))
+    detail = f"Images: {', '.join(images[:8])}" if images else "Services section confirmed"
+    if secrets:
+        detail += f"\nPasswords or keys: {', '.join(secrets[:8])}"
+        if len(secrets) > 8:
+            detail += f" and {len(secrets) - 8} more"
+    return Check(
+        "docker-compose.yml exposed",
+        Status.HIGH if secrets else Status.MEDIUM,
+        (
+            "Holds passwords or keys anyone can read, and shows the services, ports and images "
+            "behind the application."
+            if secrets
+            else "Shows the services, ports, images and settings behind the application."
+        ),
+        "Remove the file from the web root"
+        + (", and change every password and key in it." if secrets else "."),
+        detail,
+    )
+
+
+def _hide(value: str) -> str:
+    """Shorter than the usual mask: passwords in these files are often a single short word."""
+    return f"{value[:2]}...({len(value)} chars)" if len(value) > 8 else f"...({len(value)} chars)"
+
+
+def c_dockerfile(page: Page) -> Check | None:
+    text = _text(page)
+    base = re.search(r"^FROM\s+(?:--\S+\s+)?(\S+)", text, re.M | re.I)
+    step = re.search(r"^(RUN|COPY|ADD|CMD|ENTRYPOINT|WORKDIR|EXPOSE)\s+\S", text, re.M)
+    if base and step and not page.is_html:
+        return Check(
+            "Dockerfile exposed",
+            Status.LOW,
+            "Shows the base image, installed packages, file layout and build steps.",
+            "Remove the file from the web root.",
+            f"Base image {base.group(1)}",
+        )
+    return None
+
+
 RULES: dict[str, Callable[[Page], Check | None]] = {
     "git": c_git,
     "env": c_env,
@@ -372,6 +569,14 @@ RULES: dict[str, Callable[[Page], Check | None]] = {
     "crossdomain": c_crossdomain,
     "clientaccess": c_clientaccess,
     "zip": c_zip,
+    "metrics": c_metrics,
+    "svn": c_svn,
+    "hg": c_hg,
+    "pprof": c_pprof,
+    "composer_lock": c_composer_lock,
+    "package_json": c_package_json,
+    "docker_compose": c_docker_compose,
+    "dockerfile": c_dockerfile,
     "wp_users": c_wp_users,
     "xmlrpc": c_xmlrpc,
     "php_log": c_php_log,
@@ -433,92 +638,16 @@ GENERIC: dict[str, str] = {
     "/clientaccesspolicy.xml": "clientaccess",
     "/backup.zip": "zip",
     "/site.zip": "zip",
+    "/metrics": "metrics",
+    "/.svn/wc.db": "svn",
+    "/.hg/requires": "hg",
+    "/debug/pprof/": "pprof",
+    "/composer.lock": "composer_lock",
+    "/package.json": "package_json",
+    "/docker-compose.yml": "docker_compose",
+    "/Dockerfile": "dockerfile",
 }
 SECURITY_TXT = ("/.well-known/security.txt", "/security.txt")
-
-ERROR_SIGNS: list[tuple[str, re.Pattern, Status, str]] = [
-    (
-        "Directory listing enabled",
-        re.compile(r"<title>\s*Index of /|<h1>Directory listing for /", re.I),
-        Status.LOW,
-        "Directory contents are listed, exposing file names.",
-    ),
-    (
-        "Django debug page",
-        re.compile(r"You're seeing this error because you have <code>DEBUG = True</code>"),
-        Status.MEDIUM,
-        "Debug mode shows settings, paths and source code.",
-    ),
-    (
-        "Laravel or Whoops debug page",
-        re.compile(r"Whoops, looks like something went wrong|ignition-|class=\"exception_title\""),
-        Status.MEDIUM,
-        "Debug error pages show source code, environment and stack traces.",
-    ),
-    (
-        "ASP.NET detailed error page",
-        re.compile(r"Server Error in '[^']*' Application|<b> Stack Trace: </b>"),
-        Status.LOW,
-        "Detailed errors show stack traces and source lines.",
-    ),
-    (
-        "Java stack trace",
-        re.compile(r"\bat [\w$.]+\([\w$]+\.java:\d+\)|Exception in thread \""),
-        Status.LOW,
-        "Stack traces reveal classes, libraries and internal structure.",
-    ),
-    (
-        "Python traceback",
-        re.compile(r"Traceback \(most recent call last\):"),
-        Status.LOW,
-        "Tracebacks reveal source paths and code.",
-    ),
-    (
-        "PHP error output",
-        re.compile(
-            r"<b>(Fatal error|Warning|Parse error|Notice)</b>:.{0,200}? in <b>/|Stack trace:\s*#0",
-            re.S,
-        ),
-        Status.LOW,
-        "PHP errors reveal file paths and code structure.",
-    ),
-    (
-        "Node.js stack trace",
-        re.compile(r"\n\s+at [\w.<>]+ \((?:/|[A-Z]:\\)[^)]+\.js:\d+:\d+\)"),
-        Status.LOW,
-        "Stack traces reveal file paths and modules.",
-    ),
-    (
-        "Rails error page",
-        re.compile(r"Action Controller: Exception caught|ActionController::RoutingError"),
-        Status.LOW,
-        "Rails debug pages reveal routes and source.",
-    ),
-    (
-        "Spring Whitelabel error page",
-        re.compile(r"Whitelabel Error Page"),
-        Status.INFO,
-        "Identifies Spring Boot. No stack trace by itself.",
-    ),
-    (
-        "Internal file path in response",
-        re.compile(
-            r"(/var/www/|/home/\w+/|/usr/local/\w+/|/opt/\w+/|[CD]:\\(?:inetpub|Users|Windows)\\)"
-        ),
-        Status.INFO,
-        "Server file paths help an attacker map the system.",
-    ),
-    (
-        "Default server page",
-        re.compile(
-            r"Welcome to nginx!|Apache2 (Ubuntu|Debian) Default Page|<h1>It works!</h1>|"
-            r"<title>IIS Windows Server</title>|Test Page for the Apache HTTP Server",
-        ),
-        Status.INFO,
-        "A default install page suggests an unconfigured or forgotten virtual host.",
-    ),
-]
-
 
 # Admin and management consoles: (path, product, marker that confirms a 200 is the panel).
 # All raised at MEDIUM. A 401 counts as reachable; 403 and other statuses are not raised.
@@ -593,7 +722,8 @@ class DisclosureGoblin(Goblin):
 
     def estimate_requests(self, settings) -> int:
         packs = max(len(p["paths"]) for p in path_packs()) * 2
-        return len(settings.disclosure_paths) + packs + MAX_SOURCE_MAPS + len(ADMIN_PANELS)
+        fixed = MAX_SOURCE_MAPS + len(ADMIN_PANELS) + 1  # 1: the malformed URL
+        return len(settings.disclosure_paths) + packs + fixed
 
     def plan(self, ctx: TargetContext) -> list[tuple[str, str, str, str | None]]:
         """(path, method, rule, title) to request."""
@@ -624,14 +754,19 @@ class DisclosureGoblin(Goblin):
         dot_baseline = next((b.status for b in ctx.store.baselines if "/." in b.url), None)
         for path, method, rule, _title in self.plan(ctx):
             url = str(root.join(path))
-            page = await ctx.fetch(url, self.name, method, max_bytes=READ_BYTES)
+            limit = LONG_READ_BYTES if rule in LONG_READS else READ_BYTES
+            page = await ctx.fetch(url, self.name, method, max_bytes=limit)
             finding = self._assess_path(ctx, url, method, page, rule, dot_baseline)
             if finding:
                 result.findings.append(finding)
         result.findings.extend(await self._admin_panels(ctx, root))
         result.findings.extend(await self._security_txt(ctx, root))
         result.findings.extend(await self._source_maps(ctx))
-        result.findings.extend(merge_across_pages(self._scan_store(ctx)))
+        # Stored like any other page, so the error page rules below read the response.
+        await ctx.fetch(str(root.join(MALFORMED_PATH)), self.name, max_bytes=LONG_READ_BYTES)
+        pages = [page for page in ctx.store.all_pages() if self._error_page_wanted(ctx, page)]
+        pages.sort(key=lambda p: p.source == "baseline")
+        result.findings.extend(one_per_title(error_findings(self, ctx, pages)))
         return result
 
     def _assess_path(
@@ -839,52 +974,14 @@ class DisclosureGoblin(Goblin):
                 )
         return out
 
-    def _scan_store(self, ctx: TargetContext) -> list[Finding]:
-        out: list[Finding] = []
-        pages = sorted(ctx.store.all_pages(), key=lambda p: p.source == "baseline")
-        for page in pages:
-            if page.status is None or "static" in page.tags or "api_docs" in page.tags:
-                continue
-            if page.source == "js" or page.content_type.endswith("javascript"):
-                continue
-            text = page.text
-            for title, pattern, status, why in ERROR_SIGNS:
-                match = pattern.search(text)
-                if not match:
-                    continue
-                start = max(0, match.start() - 60)
-                snippet = redact_text(" ".join(text[start : match.end() + 80].split()))[:220]
-                out.append(
-                    self.finding(
-                        title=title,
-                        status=status,
-                        affected_url=page.url,
-                        observed=f"Status {page.status}: ...{snippet}...",
-                        why_it_matters=why,
-                        remediation=(
-                            "Turn off debug output and use generic error pages."
-                            if status != Status.INFO
-                            else None
-                        ),
-                        reproduce=[ctx.curl(page.url, "-s") + f" | grep -c {_grep_word(title)}"],
-                    )
-                )
-        return out
-
-
-def _grep_word(title: str) -> str:
-    words = {
-        "Directory listing enabled": "'Index of'",
-        "Django debug page": "'DEBUG = True'",
-        "Laravel or Whoops debug page": "-iE 'whoops|ignition'",
-        "ASP.NET detailed error page": "'Server Error in'",
-        "Java stack trace": "-E '\\.java:[0-9]+\\)'",
-        "Python traceback": "'Traceback'",
-        "PHP error output": "-E 'Fatal error|Stack trace'",
-        "Node.js stack trace": "-E '\\.js:[0-9]+:[0-9]+\\)'",
-        "Rails error page": "'Action Controller'",
-        "Spring Whitelabel error page": "'Whitelabel Error Page'",
-        "Internal file path in response": "-E '/var/www/|/home/|inetpub'",
-        "Default server page": "-iE 'welcome to nginx|default page|it works'",
-    }
-    return words.get(title, "''")
+    @staticmethod
+    def _error_page_wanted(ctx: TargetContext, page: Page) -> bool:
+        """Every stored response except scripts, static files and API documentation, whose
+        examples can hold stack traces. An API path that answers with an error is read."""
+        if page.status is None or "static" in page.tags:
+            return False
+        if page.source == "js" or page.content_type.endswith("javascript"):
+            return False
+        if "api_docs" not in page.tags or page.source == "url_list":
+            return True
+        return page.status >= 400 and not page.content_type.endswith("json")  # else APIGoblin

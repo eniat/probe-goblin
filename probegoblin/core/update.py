@@ -89,6 +89,8 @@ VALIDATORS: dict[str, Callable[[str], None]] = {
     "favicons.toml": _validate_toml("favicon"),
     "csp_bypass.txt": _validate_csp,
     "cdn_ranges.toml": _validate_toml("cdn"),
+    "wappalyzer_npm.toml": _validate_toml("npm"),
+    "latest_sources.toml": _validate_toml("xlsx"),
 }
 
 
@@ -129,7 +131,12 @@ class Updater:
             return UpdateResult(name, False, f"kept the current copy ({exc})")
         self._replace_file(self.root / "retirejs" / "jsrepository.json", text)
         _stamp(self.root / "retirejs" / "RETRIEVED", "github.com/RetireJS/retire.js")
-        return UpdateResult(name, True, f"{len(json.loads(text))} libraries")
+        from probegoblin.modules import _retire
+
+        data = json.loads(text)
+        unusable = _retire.uncompiled(data)
+        note = f"; a pattern for {', '.join(unusable)} cannot be used" if unusable else ""
+        return UpdateResult(name, True, f"{len(data)} libraries{note}")
 
     def webappanalyzer(self) -> UpdateResult:
         name = "webappanalyzer fingerprints"
