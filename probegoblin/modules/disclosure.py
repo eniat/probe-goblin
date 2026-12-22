@@ -890,7 +890,7 @@ class DisclosureGoblin(Goblin):
             return [
                 self.finding(
                     title="security.txt not present",
-                    status=Status.INFO,
+                    status=Status.OBSERVATION,
                     affected_url=url,
                     observed="No security.txt at /.well-known/security.txt or /security.txt",
                     why_it_matters="Researchers have no published way to report vulnerabilities.",

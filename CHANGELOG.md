@@ -4,6 +4,43 @@ All notable changes to ProbeGoblin are listed here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+One finding per problem: what used to repeat for every page, cookie, IP or certificate is now raised once, listing where it was seen.
+
+### Changed
+
+- Cookie problems are two findings per site instead of one per cookie and attribute: `Session cookies with missing or weak attributes` (LOW, or INFO when only minor points are left) and `Other cookies with missing or weak attributes` (INFO). Each lists every cookie with what is wrong with it, and Fix says which cookies each line is for. They replace the `Cookie <name> ...` and `Session cookie <name> ...` titles.
+- `Page can be framed (no clickjacking protection)` is one finding for every such page, and says which ones Chromium confirmed. `Framing confirmed in Chromium` is raised only when a page was framed although its headers looked safe.
+- HTTP compression and BREACH are one finding: `BREACH conditions may be present` when a compressed response holds a secret, listing the pages, otherwise `HTTP compression enabled`.
+- CORS is one finding per kind of problem, listing the URLs. A site that reflects any origin is raised for that only: accepting `null` and a missing `Vary: Origin` are part of it, so `Reflected CORS response without Vary: Origin` is gone.
+- `Active mixed content` and `Passive mixed content` cover both the HTML and what Chromium requested, on every page. The `... seen by the browser` titles are gone.
+- Different caching problems are one `Caching weaknesses on sensitive pages` finding (`... on landing page` when only that was checked). A single problem keeps its title. `Inconsistent caching policy across sensitive pages` is gone; pages with nothing wrong are named in the finding instead.
+- Two or more headers that name software are one `Software disclosed in response headers` finding, LOW when any gives a version. A single one keeps its title.
+- `Remember me option on login form`, `Password field allows autocomplete`, `Risky methods advertised, not tested` and `Direct IP access possible, serves the same application` are raised once per site.
+- SWEET32, BEAST, LUCKY13, RC4 and FREAK join `Weaker ciphers offered`, and POODLE joins `SSLv3 offered`, when testssl raises both. On their own they keep their titles.
+- Two or more JavaScript libraries with no version are one `JavaScript libraries with no version found` (OBSERVATION) finding, a line each. A single one keeps `<name>: version unknown`.
+- A version in a library's own file name (`slick-1.8.1.min.js`) or folder (`slick/1.8.1/slick.js`) is used even when the file does not state it. It is marked unconfirmed, and anything it would mean at LOW or worse is a MANUAL CHECK.
+- A testssl result that is the same on every IP or certificate is one finding and one table row, not one each. The IP column shows only when the IPs differ.
+- `Insufficient site isolation against Spectre` is INFO, `security.txt not present` and `No DNS CAA record` are OBSERVATION. Missing forward secrecy and post-quantum key exchange are INFO, as are other forward secrecy details testssl rates LOW.
+- `Cross-origin and permissions headers` is now `Permissions-Policy header`, as the cross-origin headers are in the Spectre finding.
+
+### Removed
+
+- `CORS results for API paths`, which only pointed at CORSGoblin's findings.
+
+### Fixed
+
+- `Certificate does not match the hostname` (MEDIUM) was raised for a certificate that matches, when the server has several certificates and the match is through a wildcard. testssl names that note `cert_trust <hostCert#1>_wildcard`, which was read as the hostname check.
+- testssl's `cert_trust_wildcard` was raised as a LOW under `Other`, repeating `Wildcard certificate in use`.
+- A certificate that names the host only in its common name was said not to match. It is now `Certificate names the host in its common name only`.
+- Images and media Chromium requested over HTTP were raised as active mixed content (MEDIUM). They are passive (LOW).
+- A port in the URL could be read as a library version, for example Select2 `8443` from `https://host:8443/js/select2.min.js`.
+- jQuery Validation was not recognised by its file name, `jquery.validate`.
+- Properties in JavaScript such as `this.options.resolve.internal` were listed as internal hostnames, documentation addresses such as 198.51.100.42 as private ones, and pieces of minified code as generic secrets.
+- A CSP with a nonce was a separate finding for every page, as the nonce changes on each response.
+- `Set on` for cookies listed the made-up URLs of the not-found check.
+
 ## [0.1.4] - 2026-12-22
 
 ### Added
@@ -119,7 +156,8 @@ First release.
 - GitHub Actions CI on Python 3.11, 3.12 and 3.13: ruff, black, mypy and pytest.
 - Releases are built from version tags by the release workflow.
 
-[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/eniat/probe-goblin/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/eniat/probe-goblin/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/eniat/probe-goblin/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/eniat/probe-goblin/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/eniat/probe-goblin/compare/v0.1.1...v0.1.2

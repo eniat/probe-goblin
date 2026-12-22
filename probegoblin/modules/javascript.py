@@ -43,10 +43,12 @@ CVES_PER_LIBRARY = 3  # advisories shown per library in the grouped finding; the
 SHORT_SUMMARY = 60  # characters of an advisory's summary on its one line in the grouped finding
 # Per-library titles folded into the one "Outdated JavaScript libraries" finding.
 OUTDATED_TITLE = re.compile(r" (has known vulnerabilities|is end of life|is outdated)$")
+NO_VERSION = ": version unknown"  # end of the title of a library with no version found
 MAX_DNS_HOSTS = 40
 # Versions read from a script's URL or by Wappalyzer, used only when JSGoblin's own rules found
 # none for the library. A URL version is confirmed when the file itself holds it.
 URL_VERSION = "script URL"
+FILE_NAME = "file name"  # slick-1.8.1.min.js: believed, but unconfirmed unless the file agrees
 WAPPALYZER_JS = "Wappalyzer JS"
 BANNER = "file banner"
 CLEAN_VERSION = re.compile(r"^\d+(\.\d+)+(-[0-9A-Za-z.]+)?$")  # not "1.12.4.min"
@@ -66,7 +68,7 @@ class Evidence:
     """One sighting of a library version, kept so it can be checked again."""
 
     method: str  # runtime, version banner, code signature, file hash, CDN URL, script URL,
-    # Wappalyzer JS, file banner, retire.js
+    # file name, Wappalyzer JS, file banner, retire.js
     url: str  # the file, or for runtime the page as it ended up
     detail: str  # matched text, hash or URL; for runtime the expression
     page: str = ""  # page to load again: runtime page, or the page that loaded a script
@@ -195,6 +197,11 @@ def version_text(text: str, version: str) -> str | None:
     return (before + found.group(0)).lstrip()
 
 
+def _name_only(lib: Library, version: str) -> bool:
+    evidence = lib.evidence.get(version, [])
+    return bool(evidence) and all(ev.method == FILE_NAME for ev in evidence)
+
+
 def _seen_itself(tech: Technology) -> bool:
     """Detected on the site, not only implied by something else that was."""
     return not (tech.sources and tech.sources[0].startswith("implied by"))
@@ -277,6 +284,7 @@ class JSGoblin(Goblin):
                     + ", ".join(unknown),
                 )
             )
+        per_library = self._unversioned(ctx, per_library)
         result.findings.extend(self._grouped(ctx, per_library, problems))
         cve_rows = self._cve_rows(problems)
         if rows:
@@ -486,19 +494,32 @@ class JSGoblin(Goblin):
             for version in sorted(v for v in lib.filename if CLEAN_VERSION.match(v)):
                 url = lib.files.get(version, "")
                 lib.candidates.setdefault(version, set()).add("filename")
-                lib.add(version, Evidence(URL_VERSION, url, url, pages.get(url, "")))
+                lib.add(version, Evidence(FILE_NAME, url, url, pages.get(url, "")))
         scripts = [(loaded_by or ctx.target, url) for url, _, _, loaded_by in sources]
         scripts += list(ctx.store.third_party_scripts)
         for page in ctx.store.html_pages():  # never a catch-all page: its paths are wrong
             info = ctx.store.info(page)
             base = ctx.store.base_url(page)
             scripts += [(page.url, urljoin(base, s.src)) for s in info.scripts] if info else []
+        scripts = list(dict.fromkeys(scripts))
+        loaded_from = {src: page_url for page_url, src in scripts}
+        for src, page_url in loaded_from.items():
+            named = _banners.named_version(src)
+            if named is None:
+                continue
+            lib = get(named[0], named[1])
+            if lib.key in own:
+                continue
+            lib.present = True
+            lib.candidates.setdefault(named[2], set()).add("filename")
+            lib.files.setdefault(named[2], src)
+            lib.add(named[2], Evidence(FILE_NAME, src, src, page_url))
         properties = []
         if ctx.browser is not None:
             properties = [
                 (page.final_url or page.url, page.js_properties or {}) for page in ctx.browser.pages
             ]
-        for seen in fingerprints.library_versions(list(dict.fromkeys(scripts)), properties):
+        for seen in fingerprints.library_versions(scripts, properties):
             if not CLEAN_VERSION.match(seen.version):
                 continue
             npm, name = wappalyzer_package(seen.name, seen.version)
@@ -510,7 +531,8 @@ class JSGoblin(Goblin):
             lib.candidates.setdefault(seen.version, set()).add(f"Wappalyzer ({seen.method})")
             if seen.method == "script URL":
                 lib.files.setdefault(seen.version, seen.url)
-                lib.add(seen.version, Evidence(URL_VERSION, seen.url, seen.url, seen.page))
+                if not any(ev.url == seen.url for ev in lib.evidence.get(seen.version, [])):
+                    lib.add(seen.version, Evidence(URL_VERSION, seen.url, seen.url, seen.page))
             else:
                 chain = seen.method.removeprefix("JS ")
                 lib.sources.setdefault(seen.version, seen.page)
@@ -650,6 +672,14 @@ class JSGoblin(Goblin):
                     notes.append(f"Version is from the script URL only; {ev.url} does not hold it")
                     refuted += 1
                 continue
+            if ev.method == FILE_NAME:
+                text = version_text(body[0], version)
+                if text:
+                    good.append(f"The file holds the version from its name: {text}")
+                    ev.fresh = text
+                else:
+                    notes.append(f"Version is from the file's name; {ev.url} does not state one")
+                continue
             if ev.method == BANNER:
                 again_read = [
                     b for b in _banners.read_banners(body[0]) if _key(b.npm, b.display) == lib.key
@@ -739,7 +769,7 @@ class JSGoblin(Goblin):
             )
             out.append(
                 self.finding(
-                    title=f"{lib.name}: version unknown",
+                    title=f"{lib.name}{NO_VERSION}",
                     status=Status.OBSERVATION,
                     affected_url=source,
                     observed=f"{lib.name} is loaded but its version could not be established"
@@ -833,6 +863,32 @@ class JSGoblin(Goblin):
             self._locate(ctx, lib, detected, problems[first_problem:])
         return out
 
+    def _unversioned(self, ctx: TargetContext, findings: list[Finding]) -> list[Finding]:
+        """Two or more libraries with no version found are one finding, a line each. One on its
+        own keeps its title."""
+        found = [f for f in findings if f.title.endswith(NO_VERSION)]
+        if len(found) < 2:
+            return findings
+        lines = []
+        for finding in found:
+            hint = re.search(r" \((.+)\)$", finding.observed or "")
+            line = f"{finding.title.removesuffix(NO_VERSION)} in "
+            line += self._short(ctx, finding.affected_url)
+            lines.append(line + (f" ({hint.group(1)})" if hint else ""))
+        merged = self.finding(
+            title="JavaScript libraries with no version found",
+            status=Status.OBSERVATION,
+            affected_url=found[0].affected_url,
+            observed="\n".join(lines),
+            why_it_matters="These are loaded, but nothing on the site states their version, so "
+            "they could not be checked for CVEs or compared with the latest release.",
+            manual_steps=[
+                "Check each version in the browser console or the top of its file, or ask the "
+                "client which release is in use."
+            ],
+        )
+        return [merged, *(f for f in findings if not f.title.endswith(NO_VERSION))]
+
     @staticmethod
     def _unlooked(ctx: TargetContext, lib: Library, rows: list[list[str]]) -> list[str]:
         """Table rows for a library with no npm package to look up; its labels for the
@@ -911,7 +967,10 @@ class JSGoblin(Goblin):
                 steps.append(f"{curl} | sha1sum  # expect {ev.detail.removeprefix('SHA-1 ')}")
             elif ev.method == "CDN URL":
                 steps.append(f"{curl} | head -c 400")
-            elif ev.method == URL_VERSION:
+            elif ev.method == FILE_NAME and not ev.fresh:
+                name = httpx.URL(ev.url).path.rsplit("/", 1)[-1]
+                steps.append(f"{ctx.curl(ev.page or ctx.target, '-s')} | grep -oF {_quote(name)}")
+            elif ev.method in (URL_VERSION, FILE_NAME):
                 steps.append(f"{curl} | grep -oF {_quote(ev.fresh or version)}")
             else:
                 steps.append(f"{curl} | grep -oF {_quote(ev.fresh or ev.detail)}")
@@ -939,7 +998,10 @@ class JSGoblin(Goblin):
         confirmed = check is None or check.confirmed
         seen = self._seen(lib, version, check)
         unconfirmed_why = (
-            "Not raised at {level} because the detection could not be reproduced on a second "
+            "Not raised at {level} because the version is only in the file's name and nothing "
+            "in the file states it. Confirm the version; if it matches, report at {level}."
+            if _name_only(lib, version)
+            else "Not raised at {level} because the detection could not be reproduced on a second "
             "check. Confirm the version with the reproduce steps; if it matches, report at {level}."
         )
         confirm_step = "Confirm the version with the reproduce steps before reporting."
@@ -1227,11 +1289,13 @@ class JSGoblin(Goblin):
         lines = [
             f"Matched in {ev.url}: {ev.detail}"
             for ev in lib.evidence.get(version, [])
-            if ev.method not in ("runtime", "CDN URL", URL_VERSION, WAPPALYZER_JS)
+            if ev.method not in ("runtime", "CDN URL", URL_VERSION, FILE_NAME, WAPPALYZER_JS)
         ]
         if check is None:
             return lines
-        if not check.confirmed:
+        if not check.confirmed and _name_only(lib, version):
+            lines.append("Unconfirmed: the version is only in the file's name")
+        elif not check.confirmed:
             lines.append("Unconfirmed: the detection could not be reproduced on a second check")
         lines += [f"Confirmed: {line}" for line in check.good]
         lines += [f"Not confirmed: {line}" for line in check.notes]

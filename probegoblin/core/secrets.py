@@ -81,7 +81,7 @@ PATTERNS: list[SecretPattern] = [
     _p(
         "Generic secret assignment",
         r"(?i)\b(?:api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|access[_-]?token|"
-        r"auth[_-]?token|secret|password|passwd)\b['\"]?\s*[:=]\s*['\"]([^'\"\s]{8,})['\"]",
+        r"auth[_-]?token|secret|password|passwd)\b['\"]?\s*[:=]\s*['\"]((?![),;:}\]+.])[^'\"\s]{8,})['\"]",
         Status.MANUAL_CHECK,
         "Matched by name only; confirm it is a real credential.",
         group=1,

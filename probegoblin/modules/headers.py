@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 from probegoblin.core import csp
@@ -21,12 +22,8 @@ REFERRER_VALUES = {
     "strict-origin-when-cross-origin",
     "unsafe-url",
 }
-INFO_HEADERS = (
-    "Permissions-Policy",
-    "Cross-Origin-Opener-Policy",
-    "Cross-Origin-Resource-Policy",
-    "Cross-Origin-Embedder-Policy",
-)
+NONCE = re.compile(r"'nonce-[^']+'")
+NONCE_SHOWN = "'nonce-...'"
 MDN = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/"
 
 
@@ -106,7 +103,8 @@ class HeaderGoblin(Goblin):
                 )
             ]
         findings: list[Finding] = []
-        shown = " | ".join(f"[{p.source}] {p.raw}" for p in enforced)
+        # A nonce is new on every response, so it would make each page look different.
+        shown = " | ".join(f"[{p.source}] {NONCE.sub(NONCE_SHOWN, p.raw)}" for p in enforced)
 
         def every(problem: Callable[[csp.Policy], str | None]) -> str | None:
             """A weakness counts only if every enforced policy has it."""
@@ -627,7 +625,7 @@ class HeaderGoblin(Goblin):
         return [
             self.finding(
                 title="Insufficient site isolation against Spectre",
-                status=Status.LOW,
+                status=Status.INFO,
                 affected_url=page.url,
                 observed="\n".join(f"{n}. {p}" for n, p in enumerate(problems, start=1)),
                 expected=(
@@ -654,14 +652,11 @@ class HeaderGoblin(Goblin):
         ]
 
     def _informational(self, ctx: TargetContext, page: Page) -> Finding:
-        lines = []
-        for header in INFO_HEADERS:
-            value = page.header(header)
-            lines.append(f"{header}: {value}" if value else f"{header}: not set")
+        value = page.header("permissions-policy")
         return self.finding(
-            title="Cross-origin and permissions headers",
+            title="Permissions-Policy header",
             status=Status.OBSERVATION,
             affected_url=page.url,
-            observed="\n".join(lines),
-            why_it_matters="Informational. These limit browser features and cross-origin access.",
+            observed=f"Permissions-Policy: {value}" if value else "Permissions-Policy: not set",
+            why_it_matters="Informational. It limits browser features such as camera and location.",
         )

@@ -6,8 +6,8 @@ import re
 
 from probegoblin.core.context import TargetContext
 from probegoblin.core.cookies import SESSION, parse_set_cookie, purpose
-from probegoblin.core.findings import merge_across_pages
-from probegoblin.core.models import Finding, ModuleResult, Page, Status
+from probegoblin.core.findings import combine, merge_across_pages, one_per_site
+from probegoblin.core.models import SEVERITIES, Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
 TOKEN_FIELD = re.compile(r"csrf|xsrf|_token|authenticity|requestverificationtoken|nonce", re.I)
@@ -71,11 +71,11 @@ class CacheGoblin(Goblin):
             findings.extend(self._assess(ctx, landing, fallback=True))
         for page in targets:
             findings.extend(self._assess(ctx, page))
-        findings.extend(self._consistency(ctx, sensitive))
+        findings = self._combined(findings, fallback=not targets)
         findings.extend(self._static_context(ctx))
         if ctx.settings.cookie:
-            findings.extend(await self._compare(ctx, sensitive + api))
-        result.findings = merge_across_pages(findings)
+            findings.extend(one_per_site(await self._compare(ctx, sensitive + api)))
+        result.findings = findings
         return result
 
     def _contains_sensitive(self, ctx: TargetContext, page: Page) -> tuple[bool, str]:
@@ -121,7 +121,7 @@ class CacheGoblin(Goblin):
                     status=status,
                     affected_url=url,
                     observed=observed,
-                    expected="Cache-Control: no-store" if sensitive else None,
+                    expected="Cache-Control: no-store",
                     why_it_matters=why + context,
                     remediation=fix,
                     reproduce=reproduce,
@@ -204,22 +204,23 @@ class CacheGoblin(Goblin):
             )
         return out
 
-    def _consistency(self, ctx: TargetContext, pages: list[Page]) -> list[Finding]:
-        policies = {(p.final_url or p.url): policy_label(p) for p in pages}
-        if len(set(policies.values())) <= 1:
-            return []
-        lines = "\n".join(f"{url}: {label}" for url, label in policies.items())
-        first = next(iter(policies))
-        return [
-            self.finding(
-                title="Inconsistent caching policy across sensitive pages",
-                status=Status.INFO,
-                affected_url=first,
-                observed=lines,
-                why_it_matters="Some sensitive pages are protected and others are not.",
-                remediation="Apply one Cache-Control policy to every sensitive page.",
-            )
-        ]
+    def _combined(self, findings: list[Finding], fallback: bool) -> list[Finding]:
+        """Different caching problems on different pages are one finding, a line each. A single
+        problem keeps its own title. Pages with nothing wrong are named, as a site that gets it
+        right in places is easier to fix."""
+        problems = merge_across_pages([f for f in findings if f.status in SEVERITIES])
+        passed = [f for f in findings if f.status not in SEVERITIES]
+        if len(problems) > 1:
+            located = [
+                f.model_copy(update={"observed": f"{f.affected_url}, {f.observed}"})
+                for f in problems
+            ]
+            place = "landing page" if fallback else "sensitive pages"
+            problems = combine(located, f"Caching weaknesses on {place}")
+        if problems and passed:
+            good = ", ".join(f.affected_url for f in passed)
+            problems[0].observed = f"{problems[0].observed}\nNo problem on: {good}"
+        return [*problems, *passed]
 
     def _static_context(self, ctx: TargetContext) -> list[Finding]:
         static = [p for p in ctx.store.all_pages() if p.ok and "static" in p.tags][:3]

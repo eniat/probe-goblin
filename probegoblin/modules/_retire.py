@@ -48,6 +48,7 @@ BOUNDARY = re.compile(
     r"__webpack_require__|/\*{3}/|module\.exports|\bexports\.\w+\s*=|webpackChunk|"
     r"\bdefine\(|node_modules/"
 )
+PORT = re.compile(r"^(\w+://[^/?#]*):\d+(?=[/?#]|$)")
 SNIPPET_BEFORE = 50
 SNIPPET_AFTER = 30
 
@@ -156,9 +157,10 @@ def validate(text: str) -> None:
 def scan_url(url: str) -> list[StaticHit]:
     hits = []
     filename = url.split("?")[0].rsplit("/", 1)[-1]
+    portless = PORT.sub(r"\1", url)  # https://host:8443/js/select2.js is not Select2 8443
     for rule in rules()[0]:
         if rule.kind == "uri":
-            match = rule.regex.search(url)
+            match = rule.regex.search(portless)
         elif rule.kind == "filename":
             match = rule.regex.search(filename)
         else:

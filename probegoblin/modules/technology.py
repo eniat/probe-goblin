@@ -16,7 +16,7 @@ import mmh3
 from probegoblin.core import datafiles
 from probegoblin.core.context import TargetContext, Technology
 from probegoblin.core.external import INSTALL_HINTS, find_tool, run_tool
-from probegoblin.core.findings import merge_across_pages
+from probegoblin.core.findings import one_per_site
 from probegoblin.core.models import Finding, ModuleResult, Status, Table
 from probegoblin.core.registry import Goblin
 from probegoblin.intelligence import nvd
@@ -49,6 +49,7 @@ DEBUG_HEADERS = {
     "x-debug-token": "Symfony profiler token",
     "x-debug-token-link": "Symfony profiler link",
 }
+MAX_SOFTWARE = 10
 TIMING_EXAMPLE = 80
 TIMING_HEADERS = {
     "x-runtime": "server processing time",
@@ -228,6 +229,7 @@ class TechnologyGoblin(Goblin):
         findings: list[Finding] = []
         seen: set[tuple[str, str, str]] = set()
         timing: dict[str, list[tuple[str, str, str]]] = {}  # lower name -> (url, name, value)
+        named: dict[tuple[str, str], list[str]] = {}  # software header, value -> URLs
         for page in ctx.store.all_pages():
             if page.status is None or page.source == "baseline":
                 continue
@@ -244,9 +246,51 @@ class TechnologyGoblin(Goblin):
                     finding = self._header_finding(ctx, hop.url, key, lower, value)
                     if finding:
                         findings.append(finding)
+                    if lower in DISCLOSURE_HEADERS:
+                        named.setdefault((key, value), []).append(hop.url)
+        if len({key.lower() for key, _value in named}) > 1:
+            findings = [f for f in findings if f.status == Status.MEDIUM]  # debug headers
+            findings.append(self._software(ctx, named))
         if timing:
             findings.append(self._timing(ctx, timing))
-        return merge_across_pages(findings)
+        return one_per_site(findings)
+
+    def _software(self, ctx: TargetContext, named: dict[tuple[str, str], list[str]]) -> Finding:
+        """Two or more headers naming software are one finding, versions first."""
+        ranked = sorted(named, key=lambda item: not VERSION_IN_VALUE.search(item[1]))
+        exact = [item for item in ranked if VERSION_IN_VALUE.search(item[1])]
+        lines = []
+        for key, value in ranked[:MAX_SOFTWARE]:
+            count = len(named[key, value])
+            lines.append(
+                f"{key}: {value} ({DISCLOSURE_HEADERS[key.lower()]}"
+                + ("" if (key, value) in exact else ", no version")
+                + f", {count} response{'s' if count > 1 else ''})"
+            )
+        if len(ranked) > MAX_SOFTWARE:
+            lines.append(f"and {len(ranked) - MAX_SOFTWARE} more")
+        first: dict[str, list[str]] = {}  # URL -> headers first seen there
+        for key in dict.fromkeys(key for key, _value in ranked):
+            url = next(urls[0] for (name, _v), urls in named.items() if name == key)
+            first.setdefault(url, []).append(key.lower())
+        names = ", ".join(dict.fromkeys(key for key, _value in ranked))
+        return self.finding(
+            title="Software disclosed in response headers",
+            status=Status.LOW if exact else Status.INFO,
+            affected_url=named[ranked[0]][0],
+            observed="\n".join(lines),
+            expected="No software names or versions in response headers",
+            why_it_matters=(
+                "Exact versions let an attacker look up known vulnerabilities without probing."
+                if exact
+                else "Names the products without a version. Useful for fingerprinting only."
+            ),
+            remediation=f"Remove {names}, or strip the versions, at the web server or proxy.",
+            reproduce=[
+                ctx.curl(url, "-sI") + f" | grep -iE '^({'|'.join(dict.fromkeys(keys))}):'"
+                for url, keys in first.items()
+            ],
+        )
 
     def _timing(self, ctx: TargetContext, timing: dict[str, list[tuple[str, str, str]]]) -> Finding:
         """Timing values change on every response, so one finding covers every header and URL."""

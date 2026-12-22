@@ -9,6 +9,8 @@ from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
 MDN = "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/"
+MAX_PAGES = 10  # listed in one finding before 'and N more'
+FRAMEABLE = "Page can be framed (no clickjacking protection)"
 
 
 def poc_html(url: str) -> str:
@@ -89,6 +91,8 @@ class ClickjackGoblin(Goblin):
             return result
         context = self._samesite_context(ctx)
         findings: list[Finding] = []
+        frameable_pages: dict[str, list[str]] = {}  # what the headers say -> pages
+        sensitive = False
         seen_final: set[str] = set()
         for page in pages:
             final = page.final_url or page.url
@@ -98,38 +102,9 @@ class ClickjackGoblin(Goblin):
             policies = csp.page_policies(page, ctx.store.info(page))
             frameable, summary, notes = framing_state(page, policies)
             observed = summary + ("\n" + "; ".join(notes) if notes else "")
-            reproduce = [
-                ctx.curl(final, "-sI")
-                + " | grep -iE '^(x-frame-options|content-security-policy):'",
-                f"Save as poc.html and open locally: {poc_html(final)}",
-            ]
             if frameable:
-                sensitive = bool(page.tags & {"login", "account", "password_reset"})
-                findings.append(
-                    self.finding(
-                        title="Page can be framed (no clickjacking protection)",
-                        status=Status.LOW,
-                        affected_url=final,
-                        observed=observed,
-                        expected="CSP frame-ancestors 'none' or 'self', or X-Frame-Options: DENY",
-                        why_it_matters=(
-                            "Another site can load this page in a hidden frame and trick a user "
-                            "into clicking on it."
-                            + (" The page holds sensitive actions." if sensitive else "")
-                            + context
-                        ),
-                        remediation=(
-                            "Send Content-Security-Policy: frame-ancestors 'none' (or 'self') and "
-                            "X-Frame-Options: DENY for older browsers."
-                        ),
-                        reproduce=reproduce,
-                        manual_steps=[
-                            "Open the PoC and confirm the page renders inside the frame.",
-                            "Check whether a single click on the framed page performs an action.",
-                        ],
-                        references=[MDN + "X-Frame-Options", MDN + "Content-Security-Policy"],
-                    )
-                )
+                frameable_pages.setdefault(observed, []).append(final)
+                sensitive = sensitive or bool(page.tags & {"login", "account", "password_reset"})
             else:
                 findings.append(
                     self.finding(
@@ -152,19 +127,79 @@ class ClickjackGoblin(Goblin):
                                 "differently."
                             ),
                             remediation="Send one consistent framing policy.",
-                            reproduce=reproduce[:1],
+                            reproduce=self._reproduce(ctx, final)[:1],
                         )
                     )
         result.findings = merge_across_pages(findings)
+        if frameable_pages:
+            result.findings.insert(0, self._frameable(ctx, frameable_pages, sensitive, context))
         if ctx.browser is None:
             result.findings.append(
                 self.not_assessed(ctx.target, "Browser framing confirmation", ctx.browser_reason)
             )
         else:
-            result.findings.extend(self._confirmations(ctx, context))
+            known = {url for urls in frameable_pages.values() for url in urls}
+            result.findings.extend(self._confirmations(ctx, context, known))
         return result
 
-    def _confirmations(self, ctx: TargetContext, context: str) -> list[Finding]:
+    def _frameable(
+        self, ctx: TargetContext, pages: dict[str, list[str]], sensitive: bool, context: str
+    ) -> Finding:
+        """Every page whose headers allow framing, and what Chromium did with it."""
+        lines = []
+        for observed, urls in pages.items():
+            shown = ", ".join(urls[:MAX_PAGES])
+            if len(urls) > MAX_PAGES:
+                shown += f" and {len(urls) - MAX_PAGES} more"
+            lines += [observed, f"On: {shown}"]
+        known = [url for urls in pages.values() for url in urls]
+        frames = ctx.browser.frames if ctx.browser else []
+        framed = [f.url for f in frames if f.outcome == "framed" and f.url in known]
+        broke = [f.url for f in frames if f.outcome == "broke out" and f.url in known]
+        if framed:
+            lines.append(f"Confirmed in Chromium, loaded in an iframe: {', '.join(framed)}")
+        if broke:
+            lines.append(f"Broke out of the iframe by script: {', '.join(broke)}")
+        first = framed[0] if framed else known[0]
+        steps = ["Check whether a single click on the framed page performs an action."]
+        if not framed:
+            steps.insert(0, "Open the PoC and confirm the page renders inside the frame.")
+        return self.finding(
+            title=FRAMEABLE,
+            status=Status.LOW,
+            affected_url=first,
+            observed="\n".join(lines),
+            expected="CSP frame-ancestors 'none' or 'self', or X-Frame-Options: DENY",
+            why_it_matters=(
+                "Another site can load these pages in a hidden frame and trick a user into "
+                "clicking on them."
+                + (" Login, account or password reset pages are among them." if sensitive else "")
+                + context
+            ),
+            remediation=(
+                "Send Content-Security-Policy: frame-ancestors 'none' (or 'self') and "
+                "X-Frame-Options: DENY for older browsers."
+            ),
+            reproduce=self._reproduce(ctx, first),
+            manual_steps=steps,
+            references=[MDN + "X-Frame-Options", MDN + "Content-Security-Policy"],
+        )
+
+    @staticmethod
+    def _reproduce(ctx: TargetContext, url: str) -> list[str]:
+        return [
+            ctx.curl(url, "-sI") + " | grep -iE '^(x-frame-options|content-security-policy):'",
+            f"Save as poc.html and open locally: {poc_html(url)}",
+        ]
+
+    def _confirmations(
+        self,
+        ctx: TargetContext,
+        context: str,
+        known: set[str],
+    ) -> list[Finding]:
+        """What Chromium did with each page. known: pages whose headers allow framing. That one
+        framed is already in their finding; only a page whose headers looked safe is its own."""
         frames = ctx.browser.frames
         if not frames:
             return [
@@ -174,6 +209,8 @@ class ClickjackGoblin(Goblin):
             ]
         out: list[Finding] = []
         for frame in frames:
+            if frame.url in known and frame.outcome == "framed":
+                continue
             if frame.outcome == "framed":
                 out.append(
                     self.finding(

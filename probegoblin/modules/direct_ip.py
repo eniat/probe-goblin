@@ -7,6 +7,7 @@ import ipaddress
 
 from probegoblin.core.context import TargetContext
 from probegoblin.core.discovery import COMPARE_BYTES
+from probegoblin.core.findings import one_per_site
 from probegoblin.core.htmlparse import parse_html
 from probegoblin.core.http_client import PURPOSE_DIRECT_IP
 from probegoblin.core.models import Finding, ModuleResult, Page, Status, Table
@@ -63,6 +64,9 @@ class IPGoblin(Goblin):
                 cdn = f" ({ctx.cdn})" if ctx.cdn else ""
                 rows.append([url, outcome + cdn])
                 result.findings.append(self._finding(ctx, url, outcome, page))
+        raised = [f for f in result.findings if f.status != Status.OK]
+        passed = [f for f in result.findings if f.status == Status.OK]
+        result.findings = one_per_site(raised) + passed
         result.tables.append(Table(title="Direct IP access", columns=["URL", "Result"], rows=rows))
         return result
 

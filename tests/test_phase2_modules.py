@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import respx
 
 from probegoblin.core.models import Status
@@ -96,6 +97,23 @@ def test_cache_compares_without_session():
     )
 
 
+def test_caching_problems_on_several_pages_are_one_finding():
+    pages = [
+        make_page(TARGET, source="landing"),
+        make_page(f"{TARGET}login", headers=[("Cache-Control", "public")], body=LOGIN_HTML),
+        make_page(f"{TARGET}account", headers=[("Cache-Control", "no-cache")], body=LOGIN_HTML),
+        make_page(f"{TARGET}reset", headers=[("Cache-Control", "no-store")], body=LOGIN_HTML),
+    ]
+    pages[3].tags.add("password_reset")
+    result = run(CacheGoblin().run(make_ctx(pages)))
+    (hit,) = [f for f in result.findings if f.status in (*PROBLEMS, Status.INFO)]
+    assert hit.title == "Caching weaknesses on sensitive pages" and hit.status == Status.LOW
+    first, second, good = hit.observed.splitlines()
+    assert first.startswith("1. LOW Sensitive page cacheable by shared caches: ")
+    assert f"{TARGET}login" in first and f"{TARGET}account" in second
+    assert good == f"No problem on: {TARGET}reset"
+
+
 # CompressionGoblin
 
 
@@ -106,12 +124,24 @@ def test_breach_info_only_with_token():
     result = run(CompressionGoblin().run(make_ctx([page])))
     hit = [f for f in result.findings if f.title == "BREACH conditions may be present"]
     assert hit and hit[0].status == Status.INFO and hit[0].manual_steps
+    assert not any("HTTP compression enabled" in f.title for f in result.findings)
     plain = make_page(
         TARGET, headers=[("Content-Encoding", "gzip")], body="<p>hi</p>", source="landing"
     )
     result = run(CompressionGoblin().run(make_ctx([plain])))
     assert titles(result, Status.INFO) == set()
     assert "HTTP compression enabled (gzip)" in titles(result, Status.OBSERVATION)
+
+
+def test_compression_is_one_finding_across_pages():
+    gzip = [("Content-Encoding", "gzip")]
+    landing = make_page(TARGET, headers=gzip, body="<p>hi</p>", source="landing")
+    login = make_page(f"{TARGET}login", headers=gzip, body=LOGIN_HTML)
+    result = run(CompressionGoblin().run(make_ctx([landing, login])))
+    (finding,) = [f for f in result.findings if f.status != Status.OK]
+    assert finding.title == "BREACH conditions may be present"
+    assert f"{TARGET}login" in finding.observed
+    assert f"Also compressed, no token seen: {TARGET}" in finding.observed
 
 
 # CORSGoblin
@@ -137,12 +167,13 @@ def test_cors_reflection_with_credentials():
     respx.get(TARGET).mock(side_effect=respond)
     result = run(CORSGoblin().run(cors_ctx()))
     issues = titles(result, Status.MEDIUM)
-    assert "CORS reflects any origin with credentials" in issues
-    assert "CORS accepts the null origin with credentials" in issues
-    assert "Reflected CORS response without Vary: Origin" in titles(result, Status.INFO)
+    assert issues == {"CORS reflects any origin with credentials"}
+    assert titles(result, Status.INFO) == set()  # null origin and Vary are part of it
     hit = [f for f in result.findings if f.status == Status.MEDIUM][0]
     assert hit.manual_steps and "valid session cookie" in hit.manual_steps[0]
     assert "Raise to HIGH" in hit.why_it_matters
+    assert "Origin: null -> ACAO: null" in hit.observed and "No Vary: Origin" in hit.observed
+    assert "Add Vary: Origin" in hit.remediation
     origins = {c.request.headers["origin"] for c in respx.calls}
     assert origins == {
         "https://probegoblin.invalid",
@@ -150,6 +181,38 @@ def test_cors_reflection_with_credentials():
         "https://app.example.com.probegoblin.invalid",
         "https://probegoblinapp.example.com",
     }
+
+
+@respx.mock
+def test_cors_is_one_finding_across_urls():
+    def respond(request):
+        headers = {"Access-Control-Allow-Origin": request.headers["origin"], "Vary": "Origin"}
+        if "/api" in str(request.url):
+            headers["Access-Control-Allow-Credentials"] = "true"
+        return respx.MockResponse(200, headers=headers)
+
+    respx.get(url__startswith=TARGET).mock(side_effect=respond)
+    json = [("Content-Type", "application/json")]
+    pages = [make_page(f"{TARGET}api/{n}", headers=json, body="{}") for n in range(3)]
+    ctx = make_ctx([make_page(TARGET, source="landing"), *pages])
+    (hit,) = run(CORSGoblin().run(ctx)).findings
+    assert hit.title == "CORS reflects any origin with credentials"
+    assert hit.status == Status.MEDIUM and hit.affected_url == f"{TARGET}api/0"
+    assert f"On {TARGET}api/0, {TARGET}api/1, {TARGET}api/2" in hit.observed
+    assert f"On {TARGET}\n" in hit.observed and "Vary" not in hit.observed
+
+
+@respx.mock
+def test_cors_null_origin_alone_is_raised():
+    def respond(request):
+        origin = request.headers["origin"]
+        return respx.MockResponse(
+            200, headers={"Access-Control-Allow-Origin": origin} if origin == "null" else {}
+        )
+
+    respx.get(TARGET).mock(side_effect=respond)
+    result = run(CORSGoblin().run(cors_ctx()))
+    assert titles(result, Status.LOW) == {"CORS accepts the null origin"}
 
 
 @respx.mock
@@ -550,3 +613,85 @@ def test_leaks_clean_page_has_nothing():
     )
     result = run(LeakGoblin().run(make_ctx([landing])))
     assert [f.status for f in result.findings] == [Status.OK]
+
+
+def test_mixed_content_from_html_and_browser_is_one_finding():
+    from probegoblin.core.browser import BrowserData, ConsoleMessage
+
+    body = '<script src="http://cdn.example.net/x.js"></script><img src="http://cdn.example.net/a.png">'
+    pages = [make_page(TARGET, body=body, source="landing"), make_page(f"{TARGET}a", body=body)]
+    ctx = make_ctx(pages)
+    text = "Mixed Content: The page was loaded over HTTPS, but requested an insecure {} '{}'."
+    ctx.browser = BrowserData(
+        console=[
+            ConsoleMessage(TARGET, "error", text.format("script", "http://cdn.example.net/x.js")),
+            ConsoleMessage(
+                TARGET, "warning", text.format("element", "http://cdn.example.net/a.png")
+            ),
+            ConsoleMessage(
+                TARGET, "warning", text.format("element", "http://cdn.example.net/b.mp4")
+            ),
+        ]
+    )
+    found = {f.title: f for f in RedirectGoblin()._mixed_content(ctx)}
+    assert set(found) == {"Active mixed content", "Passive mixed content"}
+    active, passive = found["Active mixed content"], found["Passive mixed content"]
+    assert (active.status, passive.status) == (Status.MEDIUM, Status.LOW)
+    assert active.observed.splitlines() == [
+        "script: http://cdn.example.net/x.js (requested by Chromium)",
+        f"Also on: {TARGET}a",
+    ]
+    assert "a.png" in passive.observed and "b.mp4" in passive.observed
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("var h='db01.corp.internal';", True),
+        ("fetch('http://build.acme.local/x')", True),
+        ("// see wiki.acme.corp for details", True),
+        ("var o=this.options.resolve.internal;", False),
+        ("a=n.config.internal;", False),
+        ("if(o.settings.local.get('x'))", False),
+        ("var ip='198.51.100.42';", False),  # a documentation address
+        ("var ip='10.20.30.40';", True),
+    ],
+)
+def test_internal_names_in_javascript_are_hosts_not_code(text, found):
+    js = make_page(
+        f"{TARGET}app.js",
+        headers=[("Content-Type", "application/javascript")],
+        body=text,
+        source="js",
+    )
+    ctx = make_ctx([make_page(TARGET, source="landing"), js])
+    ctx.store.js = [js]
+    result = run(LeakGoblin().run(ctx))
+    assert ("Internal hostnames or private addresses" in titles(result, Status.INFO)) == found
+
+
+def test_minified_code_is_not_a_generic_secret():
+    from probegoblin.core.secrets import find_secrets
+
+    assert find_secrets("""x="password"===e?1:2;f("secret:"),$?g(b,c,d):h("z")""") == []
+    assert [h.value for h in find_secrets("""{"password": "Tr0ub4dor&3"}""")] == ["Tr0ub4dor&3"]
+
+
+def test_login_form_findings_are_one_per_site():
+    from probegoblin.modules.cookies import CookieGoblin
+
+    form = (
+        "<form><input type=password name={}><input type=checkbox name=remember>Remember me</form>"
+    )
+    pages = [
+        make_page(TARGET, body=form.format("p"), source="landing"),
+        make_page(f"{TARGET}login", body=form.format("p")),
+        make_page(f"{TARGET}account", body=form.format("pass")),
+    ]
+    found = [f for f in run(CookieGoblin().run(make_ctx(pages))).findings]
+    names = [f.title for f in found]
+    assert names.count("Remember me option on login form") == 1
+    assert names.count("Password field allows autocomplete") == 1
+    auto = next(f for f in found if f.title == "Password field allows autocomplete")
+    assert "Password field p:" in auto.observed and "Password field pass:" in auto.observed
+    assert f"Also on: {TARGET}login" in auto.observed

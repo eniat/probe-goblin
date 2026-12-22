@@ -5,6 +5,7 @@ from __future__ import annotations
 from probegoblin.core.models import ORDER, SEVERITIES, Finding, worst
 
 MAX_LISTED = 5
+MAX_SEEN = 10  # different results listed in one finding before 'and N more'
 
 
 def merge_across_pages(findings: list[Finding]) -> list[Finding]:
@@ -28,6 +29,35 @@ def merge_across_pages(findings: list[Finding]) -> list[Finding]:
             first.observed = f"{first.observed or ''}\nAlso on: {shown}".strip()
         merged.append(first)
     return merged
+
+
+def one_per_site(findings: list[Finding]) -> list[Finding]:
+    """One finding per title. What was seen is listed once with the pages it was seen on, and
+    what differs between pages is a line each."""
+    titles: dict[str, list[Finding]] = {}
+    for finding in merge_across_pages(findings):
+        titles.setdefault(finding.title, []).append(finding)
+    out: list[Finding] = []
+    for group in titles.values():
+        first = min(group, key=lambda f: ORDER.index(f.status))
+        if len(group) == 1:
+            out.append(first)
+            continue
+        lines = [f"{f.affected_url}: {f.observed}" for f in group[:MAX_SEEN]]
+        if len(group) > MAX_SEEN:
+            lines.append(f"and {len(group) - MAX_SEEN} more")
+        fixes = list(dict.fromkeys(f.remediation for f in group if f.remediation))
+        out.append(
+            first.model_copy(
+                update={
+                    "observed": "\n".join(lines),
+                    "why_it_matters": "\n".join(dict.fromkeys(f.why_it_matters for f in group)),
+                    "remediation": "\n".join(fixes) or None,
+                    "manual_steps": list(dict.fromkeys(s for f in group for s in f.manual_steps)),
+                }
+            )
+        )
+    return out
 
 
 def combine(findings: list[Finding], title: str, common: str = "") -> list[Finding]:

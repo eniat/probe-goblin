@@ -9,6 +9,14 @@ from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
 MAX_URLS = 5
+# What a URL accepts, worst first, and the finding it belongs to. A URL that reflects any origin
+# also accepts the others, so it is raised once, for that.
+ANY, NULL, CRAFTED = "any origin", "null origin", "crafted domain"
+TITLES = {
+    ANY: "CORS reflects any origin",
+    NULL: "CORS accepts the null origin",
+    CRAFTED: "CORS origin check can be bypassed with a crafted domain",
+}
 REF = "https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS"
 MANUAL = (
     "Repeat the reflected request with a valid session cookie against an authenticated API "
@@ -89,6 +97,7 @@ class CORSGoblin(Goblin):
 
     async def run(self, ctx: TargetContext) -> ModuleResult:
         result = self.result()
+        seen: dict[str, list[Outcome]] = {}
         for url in self.urls(ctx):
             outcomes = []
             default = 443 if ctx.https else 80
@@ -99,8 +108,11 @@ class CORSGoblin(Goblin):
                 )
                 if page.status is not None:
                     outcomes.append(outcome(probe, page))
-            api = url != (ctx.landing.final_url or ctx.landing.url)
-            result.findings.extend(self._assess(ctx, url, outcomes, api))
+            if outcomes:
+                seen[url] = outcomes
+            else:
+                result.findings.append(self.not_assessed(url, "CORS probes", "no response"))
+        result.findings.extend(self._assess(ctx, seen))
         return result
 
     def _reproduce(self, ctx: TargetContext, url: str, origin: str) -> list[str]:
@@ -109,98 +121,45 @@ class CORSGoblin(Goblin):
             + " | grep -i '^access-control-'"
         ]
 
-    def _assess(
-        self, ctx: TargetContext, url: str, outcomes: list[Outcome], api: bool
-    ) -> list[Finding]:
+    def _assess(self, ctx: TargetContext, seen: dict[str, list[Outcome]]) -> list[Finding]:
+        """One finding per kind of problem, listing the URLs, as one CORS rule usually covers
+        the whole site."""
         out: list[Finding] = []
-        if not outcomes:
-            return [self.not_assessed(url, "CORS probes", "no response to the probes")]
-        by_label = {o.probe.label: o for o in outcomes}
-        reflected = [o for o in outcomes if o.reflected]
-
-        def observed_for(items: list[Outcome]) -> str:
-            lines = []
-            for o in items:
-                creds = (
-                    "Access-Control-Allow-Credentials: true" if o.credentials else "no credentials"
-                )
-                lines.append(f"Origin: {o.probe.origin} -> ACAO: {o.acao} ({creds})")
-            return "\n".join(lines)
-
-        any_origin = by_label.get("any origin")
-        null = by_label.get("null origin")
-        partial = [
-            o
-            for o in reflected
-            if o.probe.label in ("prefix match", "suffix match")
-            and not (any_origin and any_origin.reflected)
-        ]
-        for item, title in (
-            (any_origin, "CORS reflects any origin"),
-            (null, "CORS accepts the null origin"),
-        ):
-            if item is None or not item.reflected:
+        kinds: dict[str, dict[str, list[Outcome]]] = {}  # kind -> URL -> what it accepted
+        for url, outcomes in seen.items():
+            reflected = [o for o in outcomes if o.reflected]
+            labels = {o.probe.label for o in reflected}
+            if ANY in labels:
+                kinds.setdefault(ANY, {})[url] = [
+                    o for o in reflected if o.probe.label in (ANY, NULL)
+                ]
                 continue
-            if item.credentials:
-                status = Status.MEDIUM
-                why = (
-                    "Any site can make credentialed requests and read the response, so data "
-                    "available to a logged-in user can be read cross-origin. " + RAISE_TO_HIGH
-                )
-            else:
-                status = Status.MANUAL_CHECK if api else Status.LOW
-                why = (
-                    "Any site can read responses, but without credentials only data available "
-                    "anonymously is exposed."
-                )
-            if item.probe.label == "null origin":
-                why += " Sandboxed iframes and some redirects send Origin: null."
-            out.append(
-                self.finding(
-                    title=title + (" with credentials" if item.credentials else ""),
-                    status=status,
-                    affected_url=url,
-                    observed=observed_for([item]),
-                    expected="Only trusted origins in Access-Control-Allow-Origin",
-                    why_it_matters=why,
-                    remediation="Validate Origin against an exact allowlist of trusted origins.",
-                    reproduce=self._reproduce(ctx, url, item.probe.origin),
-                    manual_steps=[MANUAL],
-                    references=[REF],
-                )
-            )
-        if partial:
-            creds = any(o.credentials for o in partial)
-            out.append(
-                self.finding(
-                    title="CORS origin check can be bypassed with a crafted domain",
-                    status=(
-                        Status.MEDIUM if creds else (Status.MANUAL_CHECK if api else Status.LOW)
-                    ),
-                    affected_url=url,
-                    observed=observed_for(partial),
-                    expected="Exact origin comparison",
-                    why_it_matters=(
-                        "The origin is matched with a starts-with, ends-with or contains check, "
-                        "so an attacker-registered domain passes."
-                        + (f" Credentials are allowed. {RAISE_TO_HIGH}" if creds else "")
-                    ),
-                    remediation="Compare the full origin against an exact allowlist.",
-                    reproduce=self._reproduce(ctx, url, partial[0].probe.origin),
-                    manual_steps=[MANUAL],
-                    references=[REF],
-                )
-            )
-        wildcard = [o for o in outcomes if o.wildcard]
+            null = [o for o in reflected if o.probe.label == NULL]
+            if null:
+                kinds.setdefault(NULL, {})[url] = null
+            crafted = [o for o in reflected if o.probe.label in ("prefix match", "suffix match")]
+            if crafted:
+                kinds.setdefault(CRAFTED, {})[url] = crafted
+        for kind in TITLES:
+            if kind in kinds:
+                out.append(self._reflected(ctx, kind, kinds[kind]))
+        wildcard = {
+            url: [o for o in outcomes if o.wildcard]
+            for url, outcomes in seen.items()
+            if any(o.wildcard for o in outcomes)
+        }
         if wildcard:
-            creds = any(o.credentials for o in wildcard)
+            first, creds = next(iter(wildcard)), any(
+                o.credentials for outcomes in wildcard.values() for o in outcomes
+            )
             out.append(
                 self.finding(
                     title="CORS allows any origin (wildcard)",
                     status=Status.INFO,
-                    affected_url=url,
+                    affected_url=first,
                     observed="Access-Control-Allow-Origin: *"
-                    + (" with Access-Control-Allow-Credentials: true" if creds else ""),
+                    + (" with Access-Control-Allow-Credentials: true" if creds else "")
+                    + (f"\nOn: {', '.join(wildcard)}" if len(wildcard) > 1 else ""),
                     why_it_matters=(
                         "Any site can read anonymous responses."
                         + (
@@ -211,47 +170,99 @@ class CORSGoblin(Goblin):
                         )
                     ),
                     remediation="Use an allowlist if the responses are not meant to be public.",
-                    reproduce=self._reproduce(ctx, url, wildcard[0].probe.origin),
+                    reproduce=self._reproduce(ctx, first, wildcard[first][0].probe.origin),
                     references=[REF],
                 )
             )
-        no_vary = [o for o in reflected if not o.vary_origin]
-        if no_vary:
-            out.append(
-                self.finding(
-                    title="Reflected CORS response without Vary: Origin",
-                    status=Status.INFO,
-                    affected_url=url,
-                    observed=observed_for(no_vary[:1]) + "\nNo Vary: Origin",
-                    why_it_matters=(
-                        "A shared cache may serve a response with one origin's CORS headers to "
-                        "another origin."
-                    ),
-                    remediation="Add Vary: Origin to responses that set ACAO dynamically.",
-                    reproduce=self._reproduce(ctx, url, no_vary[0].probe.origin),
-                    references=[REF],
-                )
-            )
-        statuses = {o.status for o in outcomes}
-        if len(statuses) > 1:
+        changed = {u: o for u, o in seen.items() if len({x.status for x in o}) > 1}
+        if changed:
+            first = next(iter(changed))
             out.append(
                 self.finding(
                     title="Response status changes with the Origin header",
                     status=Status.OBSERVATION,
-                    affected_url=url,
-                    observed=", ".join(f"{o.probe.label}: {o.status}" for o in outcomes),
+                    affected_url=first,
+                    observed="\n".join(
+                        f"{url}: " + ", ".join(f"{o.probe.label}: {o.status}" for o in outcomes)
+                        for url, outcomes in changed.items()
+                    ),
                     why_it_matters="The server treats origins differently; worth a closer look.",
-                    reproduce=self._reproduce(ctx, url, outcomes[0].probe.origin),
+                    reproduce=self._reproduce(ctx, first, changed[first][0].probe.origin),
                 )
             )
-        if not out:
-            out.append(
-                self.finding(
-                    title="CORS origin validation",
-                    status=Status.OK,
-                    affected_url=url,
-                    observed="No probe origin was accepted",
-                    why_it_matters="Check passed.",
+        raised = {*changed, *wildcard, *(url for urls in kinds.values() for url in urls)}
+        for url in seen:
+            if url not in raised:
+                out.append(
+                    self.finding(
+                        title="CORS origin validation",
+                        status=Status.OK,
+                        affected_url=url,
+                        observed="No probe origin was accepted",
+                        why_it_matters="Check passed.",
+                    )
                 )
-            )
         return out
+
+    def _reflected(self, ctx: TargetContext, kind: str, urls: dict[str, list[Outcome]]) -> Finding:
+        landing = ctx.landing.final_url or ctx.landing.url
+        with_creds = [url for url, seen in urls.items() if any(o.credentials for o in seen)]
+        creds = bool(with_creds)
+        anonymous = Status.LOW if landing in urls else Status.MANUAL_CHECK
+        status = Status.MEDIUM if creds else anonymous
+        first = with_creds[0] if creds else next(iter(urls))
+        same: dict[str, list[str]] = {}  # what was accepted -> URLs
+        for url, seen in urls.items():
+            lines = []
+            for o in seen:
+                allowed = (
+                    "Access-Control-Allow-Credentials: true" if o.credentials else "no credentials"
+                )
+                lines.append(f"Origin: {o.probe.origin} -> ACAO: {o.acao} ({allowed})")
+            same.setdefault("\n".join(lines), []).append(url)
+        observed = [f"On {', '.join(where)}\n{lines}" for lines, where in same.items()]
+        no_vary = [url for url, seen in urls.items() if any(not o.vary_origin for o in seen)]
+        if no_vary:
+            where = "" if len(no_vary) == len(urls) else f" on {', '.join(no_vary)}"
+            observed.append(f"No Vary: Origin{where}")
+        title = TITLES[kind]
+        if kind == CRAFTED:
+            why = (
+                "The origin is matched with a starts-with, ends-with or contains check, so an "
+                "attacker-registered domain passes."
+                + (f" Credentials are allowed. {RAISE_TO_HIGH}" if creds else "")
+            )
+            fix = "Compare the full origin against an exact allowlist."
+        else:
+            title += " with credentials" if creds else ""
+            why = (
+                "Any site can make credentialed requests and read the response, so data "
+                "available to a logged-in user can be read cross-origin. " + RAISE_TO_HIGH
+                if creds
+                else "Any site can read responses, but without credentials only data available "
+                "anonymously is exposed."
+            )
+            if kind == NULL:
+                why += " Sandboxed iframes and some redirects send Origin: null."
+            fix = "Validate Origin against an exact allowlist of trusted origins."
+        if no_vary:
+            why += (
+                "\nWithout Vary: Origin, a shared cache may serve a response with one origin's "
+                "CORS headers to another origin."
+            )
+            fix += (
+                "\nAdd Vary: Origin to responses that set Access-Control-Allow-Origin per request."
+            )
+        example = next((o for o in urls[first] if o.credentials), urls[first][0])
+        return self.finding(
+            title=title,
+            status=status,
+            affected_url=first,
+            observed="\n".join(observed),
+            expected="Only trusted origins in Access-Control-Allow-Origin",
+            why_it_matters=why,
+            remediation=fix,
+            reproduce=self._reproduce(ctx, first, example.probe.origin),
+            manual_steps=[MANUAL],
+            references=[REF],
+        )

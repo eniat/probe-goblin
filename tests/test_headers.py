@@ -211,10 +211,21 @@ def test_csp_parser():
 def test_spectre_isolation_lists_each_missing_header():
     findings = results([("Cross-Origin-Opener-Policy", "same-origin-allow-popups")])
     found = [f for f in findings if f.title == "Insufficient site isolation against Spectre"]
-    assert len(found) == 1 and found[0].status == Status.LOW
+    assert len(found) == 1 and found[0].status == Status.INFO
     assert found[0].observed.splitlines() == [
         "1. Cross-Origin-Opener-Policy is same-origin-allow-popups, not same-origin",
         "2. Cross-Origin-Embedder-Policy not set",
         "3. Cross-Origin-Resource-Policy not set",
     ]
     assert "Site isolation against Spectre" in by_status(results(GOOD), Status.OK)
+
+
+def test_csp_nonce_does_not_split_a_finding_by_page():
+    def page(url, nonce, source="known_path"):
+        policy = f"script-src 'nonce-{nonce}' 'unsafe-eval'"
+        return make_page(url, headers=[("Content-Security-Policy", policy)], source=source)
+
+    ctx = make_ctx([page(TARGET, "aaa111", "landing"), page(f"{TARGET}login", "bbb222")])
+    found = [f for f in run(HeaderGoblin().run(ctx)).findings if "Content-Security" in f.title]
+    assert len(found) == 1
+    assert "'nonce-...'" in found[0].observed and f"Also on: {TARGET}login" in found[0].observed

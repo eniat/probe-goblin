@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from probegoblin.core import cookies as cookielib
 from probegoblin.core.models import Status
-from probegoblin.modules.cookies import CookieGoblin
+from probegoblin.modules.cookies import OTHER_TITLE, SESSION_TITLE, CookieGoblin
 from tests.conftest import TARGET, make_ctx, make_page, run
 
 
@@ -10,6 +10,11 @@ def scan(*set_cookies, url=TARGET, extra_pages=()):
     headers = [("Set-Cookie", value) for value in set_cookies]
     ctx = make_ctx([make_page(url, headers=headers, source="landing"), *extra_pages], target=url)
     return run(CookieGoblin().run(ctx)), ctx
+
+
+def grouped(result, title):
+    (found,) = [f for f in result.findings if f.title == title]
+    return found
 
 
 def titles(result, status):
@@ -40,11 +45,41 @@ def test_purpose():
 
 def test_insecure_session_cookie():
     result, ctx = scan("PHPSESSID=abcdef123456; Path=/")
-    issues = titles(result, Status.LOW)
-    assert "Cookie PHPSESSID without Secure" in issues
-    assert "Session cookie PHPSESSID without HttpOnly" in issues
-    assert "Cookie PHPSESSID without SameSite" in titles(result, Status.INFO)
+    assert titles(result, Status.LOW) == {SESSION_TITLE}
+    assert titles(result, Status.INFO) == set()
+    found = grouped(result, SESSION_TITLE)
+    assert "PHPSESSID: no Secure, no HttpOnly, no SameSite" in found.observed
+    assert found.remediation.splitlines() == [
+        "Add the Secure attribute.",
+        "Add the HttpOnly attribute.",
+        "Set SameSite=Lax or Strict explicitly.",
+    ]
+    assert len(found.reproduce) == 1
     assert ctx.shared["session_cookies"][0].name == "PHPSESSID"
+
+
+def test_cookies_are_one_finding_for_session_and_one_for_the_rest():
+    page = make_page(
+        TARGET,
+        source="landing",
+        headers=[
+            ("Set-Cookie", "PHPSESSID=abcdef123456; HttpOnly; SameSite=Lax"),
+            ("Set-Cookie", "JSESSIONID=abcdef654321; Secure; SameSite=Lax"),
+            ("Set-Cookie", "_ga=GA1.2.123"),
+            ("Set-Cookie", "banana=yellow; Secure"),
+        ],
+    )
+    result = run(CookieGoblin().run(make_ctx([page])))
+    session, other = grouped(result, SESSION_TITLE), grouped(result, OTHER_TITLE)
+    assert (session.status, other.status) == (Status.LOW, Status.INFO)
+    assert "PHPSESSID: no Secure" in session.observed
+    assert "JSESSIONID: no HttpOnly" in session.observed
+    assert "_ga (analytics cookie): no Secure" in other.observed
+    assert "banana (unknown cookie): no HttpOnly" in other.observed
+    assert "PHPSESSID" not in other.observed and "_ga" not in session.observed
+    # With several cookies, Fix says which one each line is for.
+    assert "Add the Secure attribute. (PHPSESSID)" in session.remediation
+    assert len(session.reproduce) == 2
 
 
 def test_secret_value_redacted():
@@ -56,7 +91,7 @@ def test_secret_value_redacted():
 def test_analytics_cookie_is_not_an_issue():
     result, _ = scan("_ga=GA1.2.123; Max-Age=600")
     assert titles(result, Status.LOW) == set()
-    assert "Cookie _ga without Secure" in titles(result, Status.INFO)
+    assert "no Secure" in grouped(result, OTHER_TITLE).observed
 
 
 def test_csrf_cookie_readable_by_script_is_fine():
@@ -66,25 +101,31 @@ def test_csrf_cookie_readable_by_script_is_fine():
 
 def test_samesite_none_without_secure():
     result, _ = scan("sid=abc; HttpOnly; SameSite=None")
-    assert "Cookie sid has SameSite=None without Secure" in titles(result, Status.LOW)
+    found = grouped(result, SESSION_TITLE)
+    assert found.status == Status.LOW and "SameSite=None without Secure" in found.observed
     result, _ = scan("theme=dark; HttpOnly; SameSite=None")
-    assert "Cookie theme has SameSite=None without Secure" in titles(result, Status.INFO)
+    found = grouped(result, OTHER_TITLE)
+    assert found.status == Status.INFO and "SameSite=None without Secure" in found.observed
 
 
 def test_prefix_rules():
     result, _ = scan("__Host-sid=abc; Secure; HttpOnly; Path=/app; SameSite=Lax")
-    assert "Cookie __Host-sid breaks its prefix rules" in titles(result, Status.LOW)
+    found = grouped(result, SESSION_TITLE)
+    assert found.status == Status.LOW
+    assert "breaks its prefix rules (Path is not /)" in found.observed
     result, _ = scan("__Secure-x=abc; HttpOnly; SameSite=Lax")
-    assert "Cookie __Secure-x breaks its prefix rules" in titles(result, Status.INFO)
+    found = grouped(result, OTHER_TITLE)
+    assert found.status == Status.INFO and "breaks its prefix rules (no Secure)" in found.observed
 
 
 def test_parent_domain_and_persistence():
     result, _ = scan(
         "sessionid=abc; Domain=.example.com; Secure; HttpOnly; SameSite=Lax; Max-Age=2592000"
     )
-    info = titles(result, Status.INFO)
-    assert "Cookie sessionid scoped to the parent domain" in info
-    assert "Session cookie sessionid is persistent" in info
+    found = grouped(result, SESSION_TITLE)
+    assert found.status == Status.INFO
+    assert "persistent (" in found.observed
+    assert "scoped to the parent domain (.example.com)" in found.observed
     assert titles(result, Status.LOW) == set()
 
 
@@ -93,12 +134,13 @@ def test_duplicate_with_different_attributes():
         f"{TARGET}login", headers=[("Set-Cookie", "sid=zzz; Secure; HttpOnly; SameSite=Lax")]
     )
     result, _ = scan("sid=abc; Secure; HttpOnly; SameSite=Strict", extra_pages=[login])
-    assert "Cookie sid set with different attributes" in titles(result, Status.INFO)
+    found = grouped(result, SESSION_TITLE)
+    assert found.status == Status.INFO and "set with different attributes" in found.observed
 
 
 def test_http_site_does_not_demand_secure():
     result, _ = scan("PHPSESSID=abc; HttpOnly; SameSite=Lax", url="http://app.example.com/")
-    assert "Cookie PHPSESSID without Secure" not in titles(result, Status.LOW)
+    assert SESSION_TITLE not in titles(result, Status.LOW)
 
 
 def test_manual_check_always_present_and_no_cookies():

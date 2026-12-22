@@ -2,10 +2,12 @@
 
 Requests are extra Python requests beyond the shared page store.
 
+A problem is one finding per site, listing the pages, cookies, IPs or certificates it was seen on.
+
 ## TechnologyGoblin `--tech`
 
 - Server, language, framework, CMS, JS frameworks, CDN, proxy, hosting and integrations, from the webappanalyzer fingerprints (headers, cookies, HTML, meta, script URLs and content, robots.txt, plus JS globals, DOM, background (XHR) requests and stylesheets from the browser).
-- Version and debug headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Debug-Token`, `X-Runtime`, `Server-Timing` and similar).
+- Version and debug headers (`Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Debug-Token`, `X-Runtime`, `Server-Timing` and similar). Two or more that name software are one `Software disclosed in response headers` finding, versions first: LOW when any gives a version, otherwise INFO.
 - Timing headers (`Server-Timing`, `X-Runtime`, `X-Envoy-Upstream-Service-Time`) are one INFO finding for the whole run, with a count of responses per header and one example value.
 - Favicon mmh3 hash (Shodan format), matched against a small set of verified hashes and always printed.
 - whatweb at aggression 1 as a second opinion, with redirects off.
@@ -21,10 +23,10 @@ Requests are extra Python requests beyond the shared page store.
 
 - CSP (header or meta, enforced or Report-Only, multiple policies, `unsafe-inline` and its neutralisation by nonces, hashes or `strict-dynamic`, wildcards, `data:`, `blob:`, `object-src`, `base-uri`, known bypass hosts from Google CSP Evaluator).
 - HSTS, X-Content-Type-Options, X-XSS-Protection (`0` or absent recommended), Referrer-Policy.
-- Permissions-Policy and cross-origin headers, for information.
+- `Permissions-Policy header`, for information.
 - Two or more CSP problems on a page are raised as one `Content-Security-Policy weaknesses` finding at the worst level, listing each problem with its level and the policy once. HSTS problems are grouped the same way as `Strict-Transport-Security weaknesses`. A single problem keeps its own title.
 - Landing page and every login, account and password reset page, with differences between them.
-- `Insufficient site isolation against Spectre` (LOW): Cross-Origin-Opener-Policy not `same-origin`, Cross-Origin-Embedder-Policy not `require-corp` or `credentialless`, or Cross-Origin-Resource-Policy missing or invalid on HTML pages. Each problem is a numbered line.
+- `Insufficient site isolation against Spectre` (INFO): Cross-Origin-Opener-Policy not `same-origin`, Cross-Origin-Embedder-Policy not `require-corp` or `credentialless`, or Cross-Origin-Resource-Policy missing or invalid on HTML pages. Each problem is a numbered line.
 - Requests: none.
 - Limits:
     - The CSP bypass list covers common hosts, not every JSONP endpoint.
@@ -34,6 +36,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - Every cookie from `Set-Cookie` (including on redirects) and every cookie set by JavaScript in the browser.
 - Secure, HttpOnly, SameSite, lifetime, Domain, Path, duplicates, `__Host-` and `__Secure-` rules, judged against the cookie's likely purpose (session, CSRF, analytics, preference, load balancer).
+- Problems are grouped per site: `Session cookies with missing or weak attributes` (LOW, or INFO when only SameSite, lifetime or scope is left) and `Other cookies with missing or weak attributes` (INFO). Each cookie has a line with everything wrong with it.
 - `Remember me option on login form` (LOW): a form with a password field and a checkbox named or labelled remember me, keep me signed in, stay logged in or remember this device. Read from fetched HTML and from the browser's DOM, so script-built login pages count.
 - `Password field allows autocomplete` (INFO): a password field without `autocomplete="off"` or `"new-password"`, on the field or its form. Informational because most browsers now ignore autocomplete=off on login forms.
 - `Session token in URL` (MEDIUM): `;jsessionid=` or session-style query parameters (`PHPSESSID`, `sessionid`, `sid` and similar) in links, form actions, redirects, final URLs and requests the browser made, on the target's host. Values are shown as their first 4 characters. socket.io and Engine.IO connection ids are left out.
@@ -47,7 +50,7 @@ Requests are extra Python requests beyond the shared page store.
 ## ClickjackGoblin `--clickjack`
 
 - X-Frame-Options and CSP `frame-ancestors` on every HTML page fetched; meta and Report-Only `frame-ancestors` are ignored, as browsers ignore them.
-- Browser confirmation: each browsed page is loaded in an iframe on a local page and recorded as framed, blocked or broke out.
+- Browser confirmation: each browsed page is loaded in an iframe on a local page and recorded as framed, blocked or broke out. The result is added to `Page can be framed (no clickjacking protection)`, one finding for every such page. `Framing confirmed in Chromium` is its own finding only when the headers looked safe.
 - Any frameable page is LOW. The session cookie's SameSite value is noted, because Lax or Strict makes authenticated clickjacking unlikely.
 - Gives a PoC HTML snippet to open locally.
 - Requests: none (up to 4 browser loads).
@@ -59,6 +62,7 @@ Requests are extra Python requests beyond the shared page store.
 
 - Cache-Control, Pragma, Expires and Vary on login, account, password reset and API responses, judged by what the page contains (password form, anti-CSRF token, session cookie).
 - When none of those pages is found, the landing page is checked instead and every problem is INFO, titled `Landing page ...`.
+- Two or more different problems are one `Caching weaknesses on sensitive pages` finding, a numbered line each, naming the pages with nothing wrong too. A single problem keeps its own title.
 - With `--cookie`: compares the authenticated and anonymous responses for the same pages.
 - Requests: up to 4 with `--cookie`, otherwise none.
 - Limits:
@@ -66,7 +70,7 @@ Requests are extra Python requests beyond the shared page store.
 
 ## CompressionGoblin `--compression`
 
-- Content-Encoding on the landing and sensitive pages. Raises a BREACH manual check only when a compressed response also holds a secret token.
+- Content-Encoding on the landing and sensitive pages. One finding per site: `BREACH conditions may be present` (INFO) when a compressed response also holds a secret token, with the pages, otherwise `HTTP compression enabled (<encoding>)` (OBSERVATION).
 - Requests: none.
 - Limits:
     - Does not test reflection, so BREACH is never confirmed.
@@ -74,7 +78,7 @@ Requests are extra Python requests beyond the shared page store.
 ## CORSGoblin `--cors`
 
 - Probes the landing page and up to 4 API URLs with `https://probegoblin.invalid`, `null`, a prefix-match origin and a suffix-match origin (including the port when it is not the default).
-- Reflected or `null` origins with credentials, wildcards, missing `Vary: Origin`, status changes.
+- Reflected or `null` origins with credentials, wildcards, missing `Vary: Origin`, status changes. One finding per kind of problem, listing the URLs. A URL that reflects any origin is raised for that only, with `null` and `Vary: Origin` as part of it.
 - Reflected origins with credentials are MEDIUM, as ProbeGoblin does not see what the response holds. Raise to HIGH by hand if it carries personal, account or other sensitive data, or tokens that act on the user's behalf.
 - Requests: up to 20.
 - Limits:
@@ -84,7 +88,7 @@ Requests are extra Python requests beyond the shared page store.
 ## RedirectGoblin `--redirects`
 
 - Plain HTTP to HTTPS (permanent, same host), HTTPS to HTTP downgrades, loops, long chains, hostname canonicalisation.
-- Mixed content from the HTML and from the browser's console and network log, active and passive kept apart.
+- Mixed content from the HTML and from the browser's console and network log, as one `Active mixed content` (MEDIUM) and one `Passive mixed content` (LOW) finding. What Chromium really requested is marked.
 - Lists redirect-style parameters (`next`, `url`, `redirect_uri`, `returnUrl` and similar) as manual checks. Never tests them.
 - `Basic authentication over unencrypted HTTP` (HIGH) and `Digest authentication over unencrypted HTTP` (MEDIUM): a 401 with that `WWW-Authenticate` scheme on any plain HTTP response seen, including the HTTP check.
 - Requests: 1 plus same-host redirects.
@@ -141,7 +145,7 @@ Requests are extra Python requests beyond the shared page store.
 - Requests: none, or up to 20 with `--endpoints`.
 - Limits:
     - A public endpoint such as a product list is a manual check too: only you can say what is meant to be public.
-    - Pattern matching; generic matches can be false positives.
+    - Pattern matching; generic matches can be false positives. In JavaScript an internal hostname counts only in a string, a URL or a comment line, so properties such as `options.internal` are not listed.
     - Third-party JS is only scanned when the browser stage runs.
 
 ## JSGoblin `--javascript`
@@ -168,10 +172,11 @@ Requests are extra Python requests beyond the shared page store.
 - When nothing at all could check a version, the CVEs column shows `? (lookup failed)`, the status says `CVEs not checked`, and the library is NOT ASSESSED rather than passed. "No known vulnerability matched" only appears when a source actually answered.
 - Failed lookups are listed together in one `Vulnerability lookups` (NOT ASSESSED) finding, a line per source.
 - File banners: the opening comment of each script, and `/*! */` and `@license` comments inside bundles, such as `bootbox.js 5.5.2`, `Magnific Popup - v1.1.0 - 2016-02-20` or a `Version: 5.0.3` line under the library's name. The name and version must come from the same comment, and a version said to be required, included, based on or a licence's is never taken. Used only for libraries with no runtime or RetireJS version. The method shows as `file banner`.
-- Every JavaScript library Wappalyzer's fingerprints detect is listed. One whose version nothing can read is `<name>: version unknown`, never a guess.
+- Every JavaScript library Wappalyzer's fingerprints detect is listed. One whose version nothing can read is `<name>: version unknown`, never a guess. Two or more are one `JavaScript libraries with no version found` finding, a line each.
 - retire.js second opinion: when the `retire` command is installed, it scans copies of the scripts already collected, under neutral file names, with `--deep`, which also reads minified code. Results are merged by npm package and show `retire.js` as a method. When it is not installed or fails, `retire.js second opinion` (NOT ASSESSED) says why.
 - Wappalyzer handoff: when Wappalyzer's fingerprints (the same set TechnologyGoblin uses) read a version for a JavaScript library from a script URL or a JS property, and JSGoblin's own rules found no version for it, that version is assessed like the rest. The name is mapped to its npm package (`probegoblin/data/wappalyzer_npm.toml`, or the js_runtime.yaml entry of the same name). Libraries outside Wappalyzer's JavaScript categories count too when they map to an npm package (DPlayer is a video player, TinyMCE a rich text editor). Libraries with no known package, from Wappalyzer or a banner, are listed in one `Library versions not looked up` (NOT ASSESSED) finding. A version JSGoblin found itself is never replaced.
-- A version from a filename or a script URL (`?ver=4.1.4`) counts only once the file itself holds it. When the file is read again and does not, the version is dropped and the library shows `Unknown`, with the URL's version as a hint.
+- A version in a library's own file name (`slick-1.8.1.min.js`) or in the folder named after it (`slick/1.8.1/slick.js`) is used when nothing better gives one. When the file does not state it too, it is marked unconfirmed, so a known vulnerability is a MANUAL CHECK. Only known library names count, never `app-1.2.3.js` or a folder that could be the site's own version.
+- A version elsewhere in a script URL (`?ver=4.1.4`) counts only once the file itself holds it. When the file is read again and does not, the version is dropped and the library shows `Unknown`, with the URL's version as a hint.
 - `Outdated JavaScript libraries`: every confirmed library that is outdated, end of life or has known vulnerabilities is one finding, written as a report entry, at the worst level among them. Observed has a line per library (version, file, latest release, fixed version, end of life) and its top 3 advisories on one line each (ID, level and CVSS, short description), worst first. Fix gives the upgrade for each library, and Reproduce one command per library. How each version was detected and confirmed stays in the JavaScript libraries table. Unconfirmed libraries stay as their own MANUAL CHECK findings until confirmed.
 - A library found in several versions (for example a private copy compiled into a bundle next to the page's global copy) is not a mistake: each copy is loaded and each is checked. The version the runtime check read is the global copy; the others are marked with their file and `global copy is X`, and a current copy not in the finding is listed as `also loaded: X (global, current)`. The Markdown table puts them on one row: `3.3.1 (/js/app.js), 3.7.1 (global)`, with latest and CVEs per version.
 - `JavaScript library CVEs` table: every advisory for those libraries, with level, CVSS, affected range, fixed version, EPSS, CISA KEV and source.
@@ -182,7 +187,7 @@ Requests are extra Python requests beyond the shared page store.
     - Banner, code signature and file hash: the same-host file is fetched again with the same cookies and headers, and must still match. Third-party files are checked from a second browser visit to the page that loaded them; they are never requested directly.
     - Runtime: the page is loaded again in a fresh browser and the expression must return the same version.
     - URL path version: confirmed only when the file's own banner agrees.
-    - Filename, `?ver=` and Wappalyzer script URL versions: confirmed when the file fetched again holds the version; Reproduce greps for the text around it.
+    - File name, `?ver=` and Wappalyzer script URL versions: confirmed when the file fetched again holds the version; Reproduce greps for the text around it. For a file name the file does not back up, Reproduce greps the page for the name.
     - File banner: the file fetched again must state the same version. For retire.js, it must still hold the version it read.
     - Wappalyzer JS property: the page is loaded again and the property must give the same version.
     - Observed shows what matched the first time (`Matched in ...`), then `Confirmed:` or `Not confirmed:` for each check.
@@ -209,17 +214,18 @@ Requests are extra Python requests beyond the shared page store.
 
 - `testssl --jsonfile <tmp> <url>` with testssl's default checks (plus `--ip` when pinned). Protocols, ciphers, forward secrecy, certificate, renegotiation, TLS compression and vulnerability checks, grouped, with testssl's own ratings.
 - The TLS table shows each group once, in testssl's order, with plain check names. Ratings and results use testssl's own terminal colours: CRITICAL bold red, HIGH red, MEDIUM yellow, LOW bold yellow, WARN magenta, OK green, INFO plain. Each group name takes the colour of its worst rating.
-- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use` (INFO), with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl does not rate these.
+- Wildcard certificates (`*.` in the common name or subjectAltName) are flagged as `Wildcard certificate in use` (INFO), with a `FLAG` row in the table, in testssl's bold cyan for hints. testssl's own note, `cert_trust_wildcard` (LOW), is not repeated.
 - Each finding's "Why it matters" ends with a rating line, for example `Rating: testssl.sh CRITICAL (bold red), raised here as MEDIUM.` ProbeGoblin's levels for TLS:
     - An untrusted chain is MEDIUM, or LOW when the chain ends at a private CA (testssl's `self signed CA in chain`), as that is expected on internal services.
     - An expired certificate is MEDIUM; one close to expiry is INFO.
     - Heartbleed and Winshock are CRITICAL; SSLv2, SSLv3, NULL, anonymous and export ciphers, CCS, Ticketbleed, ROBOT and DROWN are HIGH.
+    - A missing CAA record is OBSERVATION. No forward secrecy, no post-quantum key exchange, and other forward secrecy details testssl rates LOW, are INFO.
     - Anything not listed keeps testssl's rating.
 - Everything testssl rates LOW or worse is shown. A check ProbeGoblin does not know, for example one a newer testssl adds, goes in the group `Other` with testssl's rating. HSTS, HPKP, BREACH, cookie flags and the security header list belong to other Goblins; `cert_caIssuers` and `overall_grade` repeat the trust finding and the summary line.
-- With several certificates each is assessed, marked `(certificate 2)` and so on.
+- With several IPs or certificates each is assessed. A result that is the same on all of them is one finding and one table row, saying where (`on all 2 IPs, certificate 1 and certificate 2`). The IP column shows only when the IPs differ.
 - The CAA record, key usage, session ticket lifetime, signature algorithms, post-quantum key exchange, F5 BIG-IP cookie, Age header, private IP in a header and redirect to plain HTTP appear only when rated. The last two are left to LeakGoblin and RedirectGoblin when those raised them.
 - `--testssl-json <folder>` keeps testssl's raw JSON for each target, also after a timeout.
-- Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each.
+- Weak cipher findings (NULL, anonymous, export, LOW, 3DES and obsoleted CBC groups, and each weaker cipher) are grouped into one `Weaker ciphers offered` finding at the worst level, one line each. SWEET32, BEAST, LUCKY13, RC4 and FREAK join it, and POODLE joins `SSLv3 offered`, as they need those ciphers or that protocol and have the same fix. When testssl raises only the attack, it is a finding of its own.
 - Requests: none from ProbeGoblin (testssl makes its own connections).
 - Limits:
     - testssl tests every IP the hostname resolves to, which can take a long time behind a CDN.

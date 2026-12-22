@@ -5,7 +5,7 @@ import json
 import pytest
 
 from probegoblin.modules import _fingerprints, _retire
-from probegoblin.modules._banners import read_banners
+from probegoblin.modules._banners import named_version, read_banners
 from tests.conftest import FIXTURES
 
 BANNERS = FIXTURES / "js" / "banners"
@@ -109,3 +109,32 @@ def test_the_lodash_pattern_with_a_lookbehind_works():
     assert ("lodash", "4.17.15") in hits
     short = 'x.VERSION="1.2",y="__lodash_hash_undefined__"'
     assert not _retire.scan_content("https://a.example/v.js", short)
+
+
+def test_port_is_not_a_library_version():
+    assert _retire.scan_url("https://app.example.com:8443/js/select2.min.js") == []
+    (hit,) = _retire.scan_url("https://app.example.com:8443/4.0.3/js/select2.min.js")
+    assert hit.version == "4.0.3"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("js/slick-1.8.1.min.js", ("slick-carousel", "1.8.1")),
+        ("js/jquery-ui-1.12.1.min.js", ("jquery-ui", "1.12.1")),
+        ("js/jquery-3.6.0.slim.min.js", ("jquery", "3.6.0")),
+        ("js/jquery.validate-1.19.3.min.js", ("jquery-validation", "1.19.3")),
+        ("js/select2_4.0.13.min.js", ("select2", "4.0.13")),
+        ("js/moment-timezone-0.5.31.js", ("moment-timezone", "0.5.31")),
+        ("npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js", ("bootstrap", "4.6.2")),
+        ("libs/bootbox.js/5.5.2/bootbox.min.js", ("bootbox", "5.5.2")),
+        ("assets/3.2.1/js/bootstrap.js", None),  # the site's own version
+        ("js/app-1.2.3.js", None),
+        ("js/list-2.3.1.js", None),  # an everyday word
+        ("js/slick.min.js?ver=9.9", None),
+        ("js/bootstrap-4.min.js", None),  # not a full version
+    ],
+)
+def test_version_in_a_file_name(path, expected):
+    found = named_version(f"https://app.example.com/{path}")
+    assert (found and (found[0], found[2])) == expected

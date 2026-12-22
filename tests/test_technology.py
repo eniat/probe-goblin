@@ -47,8 +47,24 @@ def test_detects_stack(monkeypatch):
     assert found["WordPress"] == "6.4.2"
     assert "MySQL" in found  # implied by WordPress
     issues = {f.title for f in result.findings if f.status == Status.LOW}
-    assert "Version disclosed in Server header" in issues
-    assert "Version disclosed in X-Powered-By header" in issues
+    assert "Software disclosed in response headers" in issues
+    (hit,) = [f for f in result.findings if f.title == "Software disclosed in response headers"]
+    assert hit.observed.splitlines() == [
+        "Server: nginx/1.18.0 (server software, 1 response)",
+        "X-Powered-By: PHP/7.4.33 (application framework or language, 1 response)",
+    ]
+    assert hit.reproduce[0].endswith("| grep -iE '^(server|x-powered-by):'")
+
+
+def test_one_software_header_keeps_its_own_title(monkeypatch):
+    pages = [
+        make_page(TARGET, headers=[("Server", "nginx/1.18.0")], source="landing"),
+        make_page(f"{TARGET}login", headers=[("Server", "nginx/1.18.0")]),
+        make_page(f"{TARGET}api", headers=[("Server", "Kestrel/2.0")]),
+    ]
+    result, _ = tech_run(pages, monkeypatch)
+    (hit,) = [f for f in result.findings if f.title == "Version disclosed in Server header"]
+    assert "nginx/1.18.0" in hit.observed and "Kestrel/2.0" in hit.observed
 
 
 def test_header_without_version_is_info(monkeypatch):

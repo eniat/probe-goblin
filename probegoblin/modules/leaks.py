@@ -64,7 +64,15 @@ BUCKET_GREP = (
     "blob\\.core\\.windows\\.net|storage\\.googleapis\\.com)'"
 )
 INTERNAL_GREP = " | grep -oE '(10|172|192\\.168)\\.[0-9.]+|[a-z0-9.-]+\\.(internal|local|corp|lan)'"
-LOCAL_SUFFIX_FALSE = {"window.local", "this.local", "e.local", "t.local"}
+# Code, not hosts: this.options.internal, window.local, e.local.
+CODE_LABELS = {"this", "window", "self", "module", "exports", "document", "globalthis"}
+COMMENT = re.compile(r"^\s*(?://|/?\*)")
+# Private, loopback and link-local. The documentation ranges (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24) are examples, not anyone's network.
+PRIVATE_NETS = [
+    ipaddress.ip_network(net)
+    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16")
+]
 
 
 @dataclass
@@ -113,7 +121,22 @@ def _private(ip: str) -> bool:
         address = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return address.is_private or address.is_loopback or address.is_link_local
+    return any(address in net for net in PRIVATE_NETS)
+
+
+def _internal_host(text: str, match: re.Match, code: bool) -> bool:
+    """Is this a hostname, rather than a property such as this.options.resolve.internal? In
+    JavaScript a host is in a string, a URL or a comment line."""
+    labels = match.group(1).lower().split(".")
+    after = text[match.end() : match.end() + 2]
+    if labels[0] in CODE_LABELS or len(labels[0]) == 1 or labels[0] == "www":
+        return False
+    if after[:1] in ("(", "=", "[") or re.match(r"\.\w", after):
+        return False
+    if not code or text[max(0, match.start() - 1) : match.start()] in tuple("\"'`/@"):
+        return True
+    line = text[text.rfind("\n", 0, match.start()) + 1 : match.start()]
+    return bool(COMMENT.match(line))
 
 
 # Secret kinds rated MEDIUM or worse are live credentials: remove and rotate.
@@ -284,7 +307,7 @@ class LeakGoblin(Goblin):
                     internal.setdefault(f"private IP {ip}", source.url)
             for match in INTERNAL_HOST.finditer(text):
                 host = match.group(1).lower()
-                if host not in LOCAL_SUFFIX_FALSE and not host.startswith(("www.", "e.", "t.")):
+                if _internal_host(text, match, "JavaScript" in source.kind):
                     internal.setdefault(f"internal host {host}", source.url)
             for match in LOCALHOST.finditer(text):
                 internal.setdefault(f"{match.group(1)}", source.url)

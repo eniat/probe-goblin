@@ -7,6 +7,7 @@ which breaks the GET, HEAD and OPTIONS only rule.
 from __future__ import annotations
 
 from probegoblin.core.context import TargetContext
+from probegoblin.core.findings import one_per_site
 from probegoblin.core.models import Finding, ModuleResult, Status, Table
 from probegoblin.core.registry import Goblin
 
@@ -54,6 +55,7 @@ class MethodsGoblin(Goblin):
             dav = page.header("dav")
             rows.append([url, str(page.status), ", ".join(allow) or "-", ", ".join(cors) or "-"])
             result.findings.append(self._assess(ctx, url, page.status, allow, cors, dav))
+        result.findings = one_per_site(result.findings)
         result.tables.append(
             Table(
                 title="OPTIONS responses",

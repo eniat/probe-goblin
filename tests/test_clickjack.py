@@ -85,3 +85,21 @@ def test_samesite_context_in_why():
     issue = [f for f in result.findings if f.status == Status.LOW][0]
     assert "SameSite=Lax" in issue.why_it_matters
     assert "unlikely" in issue.why_it_matters
+
+
+def test_pages_with_different_framing_headers_are_one_finding():
+    pages = [
+        make_page(TARGET, source="landing"),
+        make_page(f"{TARGET}login"),
+        make_page(f"{TARGET}a", headers=[("Content-Security-Policy", "frame-ancestors *")]),
+        make_page(f"{TARGET}b", headers=[("X-Frame-Options", "DENY")]),
+    ]
+    result = run(ClickjackGoblin().run(make_ctx(pages)))
+    (finding,) = [f for f in result.findings if f.status == Status.LOW]
+    assert finding.observed.splitlines() == [
+        "No X-Frame-Options and no CSP frame-ancestors",
+        f"On: {TARGET}, {TARGET}login",
+        "CSP frame-ancestors *",
+        "frame-ancestors allows any origin",
+        f"On: {TARGET}a",
+    ]

@@ -113,7 +113,8 @@ GROUPS: list[tuple[str, str, list[str]]] = [
 ]
 OTHER = len(GROUPS) - 1
 # Owned by other modules (headers, cookies, BREACH), or repeats of the trust finding
-# (cert_caIssuers) and the summary (overall_grade), so not shown here.
+# (cert_caIssuers), the wildcard finding (cert_trust_wildcard) and the summary
+# (overall_grade), so not shown here.
 SKIP = {
     "HSTS",
     "HPKP",
@@ -123,6 +124,7 @@ SKIP = {
     "cookie_secure",
     "cookie_httponly",
     "cert_caIssuers",
+    "cert_trust_wildcard",
     "overall_grade",
 }
 SKIP_PREFIXES = ("HSTS_", "HPKP_")
@@ -190,6 +192,7 @@ TITLES = {
     "secure_client_renego": "Client-initiated renegotiation",
     "secure_renego": "Secure renegotiation",
     "CRIME_TLS": "TLS compression (CRIME)",
+    "intermediate_cert_expiration": "Intermediate certificate expiry",
     "cert_ocspRevoked": "Certificate revoked",
     "cert_crlRevoked": "Certificate revoked",
     "DNS_CAArecord": "No DNS CAA record",
@@ -233,6 +236,8 @@ LABELS = {
     "certificate_transparency": "Certificate transparency",
     "certs_list_ordering_problem": "Chain order problem",
     "intermediate_cert_badOCSP": "Intermediate OCSP",
+    "intermediate_cert_expiration": "Intermediate expiry",
+    "intermediate_cert_notAfter": "Intermediate valid until",
     "secure_renego": "Secure renegotiation",
     "secure_client_renego": "Client-initiated renegotiation",
     "CRIME_TLS": "CRIME (TLS compression)",
@@ -289,7 +294,9 @@ LEVELS: dict[str, Status] = {
     "cert_revocation": Status.INFO,
     "OCSP_stapling": Status.INFO,
     "certificate_transparency": Status.INFO,
-    "FS": Status.LOW,
+    "DNS_CAArecord": Status.OBSERVATION,
+    "FS": Status.INFO,
+    "FS_KEMs": Status.INFO,
     "secure_renego": Status.MEDIUM,
     "secure_client_renego": Status.LOW,
     "CRIME_TLS": Status.MEDIUM,
@@ -360,10 +367,14 @@ def parse_testssl(text: str) -> list[Item]:
     return items
 
 
+# testssl numbers the certificates when a server has several, and the intermediates. The mark is
+# not always last: "cert_trust <hostCert#1>_wildcard" is cert_trust_wildcard, not cert_trust.
+NUMBERED = re.compile(r" <(hostCert)?#(\d+)>")
+
+
 def base_id(item_id: str) -> str:
-    """The id without the suffix testssl adds when a server has several certificates, such as
-    ' <hostCert#2>'."""
-    return item_id.split(" ", 1)[0]
+    """The id without the numbers testssl adds, such as ' <hostCert#2>'."""
+    return NUMBERED.sub("", item_id)
 
 
 def skipped(item_id: str) -> bool:
@@ -387,6 +398,8 @@ def _place(item: Item) -> tuple[int, int] | None:
     item_id = base_id(item.id)
     rated = item.severity in TESTSSL_LEVEL
     quiet = item_id in QUIET or item_id.startswith("cipher_order-")
+    if item_id.startswith("intermediate_cert") and item_id != "intermediate_cert_badOCSP":
+        quiet = True
     if quiet and not rated and item.severity != "WARN":
         return None
     for group, (_name, _flag, ids) in enumerate(GROUPS):
@@ -400,15 +413,19 @@ def _place(item: Item) -> tuple[int, int] | None:
 
 
 def wildcard_items(items: list[Item]) -> list[Item]:
-    """One cert_wildcard item per IP whose certificate names a *. host, in CN or SAN."""
+    """One cert_wildcard item per IP whose certificate names a *. host, in CN or SAN, or that
+    testssl says is trusted through a wildcard."""
     names: dict[str, list[str]] = {}
     for item in items:
-        if item.id.split()[0] not in ("cert_commonName", "cert_subjectAltName"):
+        if base_id(item.id) not in ("cert_commonName", "cert_subjectAltName"):
             continue
         found = names.setdefault(item.ip, [])
         for name in item.finding.split():
             if name.startswith("*.") and name not in found:
                 found.append(name)
+    for item in items:
+        if base_id(item.id) == "cert_trust_wildcard" and not names.get(item.ip):
+            names[item.ip] = ["a wildcard (name not given by testssl)"]
     return [
         Item(id="cert_wildcard", ip=ip, severity="FLAG", finding=", ".join(found))
         for ip, found in names.items()
@@ -432,6 +449,9 @@ def level_of(item: Item) -> tuple[Status, str]:
     base = base_id(item.id)
     if base.startswith("BEAST_CBC_"):
         base = "BEAST"
+    group = group_of(item)
+    if item.severity == "LOW" and group and group[0] == "Forward secrecy":
+        return Status.INFO, ""  # curves, signature algorithms: detail, unless testssl says worse
     level = LEVELS.get(base)
     return level or TESTSSL_LEVEL.get(item.severity, Status.INFO), ""
 
@@ -440,6 +460,101 @@ def rating_line(item: Item, level: Status, reason: str = "") -> str:
     colour = TESTSSL_STYLE.get(item.severity, "plain")
     line = f"Rating: testssl.sh {item.severity} ({colour}), raised here as {level.name}."
     return f"{line} {reason}" if reason else line
+
+
+# Attacks that need a cipher or protocol testssl also lists: the same problem and the same fix,
+# so they join that finding when it is raised.
+ATTACK_ON = {
+    "SWEET32": "Weaker ciphers offered",
+    "BEAST": "Weaker ciphers offered",
+    "LUCKY13": "Weaker ciphers offered",
+    "RC4": "Weaker ciphers offered",
+    "FREAK": "Weaker ciphers offered",
+    "POODLE_SSL": "SSLv3 offered",
+}
+WILDCARD = "Wildcard certificate in use"
+CIPHERS = "Weaker ciphers offered"
+# testssl rates this like a mismatch, as browsers no longer read the common name, but the name
+# is there.
+CN_ONLY = "Certificate names the host in its common name only"
+
+
+def title_of(item: Item) -> str:
+    """The finding an item belongs to. The same check on another IP or certificate, and every
+    weak cipher, belong to one finding."""
+    base = base_id(item.id)
+    if base.startswith(("cipher-", "cipherlist_")) and item.severity in TESTSSL_LEVEL:
+        return CIPHERS
+    if base == "cert_trust" and item.finding.startswith("via CN"):
+        return CN_ONLY
+    group = group_of(item)
+    return TITLES.get(base) or f"{group[0] if group else ''}: {_label(item)}"
+
+
+def assessed(items: list[Item]) -> list[Item]:
+    """What findings are made of: shown items, less those that repeat another one."""
+    bases = {base_id(i.id) for i in items}
+    beast_ips = {i.ip for i in items if i.id == "BEAST"}
+    out = []
+    for item in items:
+        base = base_id(item.id)
+        # The same problem as the expiry check, kept in the table only.
+        if base == "cert_notAfter" and "cert_expirationStatus" in bases:
+            continue
+        if base == "intermediate_cert_notAfter" and "intermediate_cert_expiration" in bases:
+            continue
+        # testssl gives BEAST as a verdict plus one BEAST_CBC_<protocol> item per protocol
+        # listing the CBC ciphers. They are one problem, so the ciphers join the verdict.
+        if item.id.startswith("BEAST_CBC_") and item.ip in beast_ips:
+            continue
+        if group_of(item) is not None:
+            out.append(item)
+    return out
+
+
+def problems(items: list[Item]) -> dict[str, list[Item]]:
+    """Finding title -> the items rated LOW or worse behind it, wildcard included."""
+    out: dict[str, list[Item]] = {}
+    for item in assessed(items):
+        if item.severity in TESTSSL_LEVEL:
+            out.setdefault(title_of(item), []).append(item)
+    for title, group in list(out.items()):
+        base = base_id(group[0].id)
+        parent = ATTACK_ON.get("BEAST" if base.startswith("BEAST_CBC_") else base)
+        if parent in out:
+            out[parent] += out.pop(title)
+    wildcard = wildcard_items(items)
+    if wildcard:
+        out[WILDCARD] = wildcard
+    return out
+
+
+def places(found: list[Item], every: list[Item]) -> str:
+    """Where a result was seen, when the server has several IPs or certificates: '' when there
+    is only one of each, or the result is the same on all of them."""
+    parts = []
+    all_ips = list(dict.fromkeys(i.ip for i in every if i.ip))
+    ips = list(dict.fromkeys(i.ip for i in found if i.ip))
+    if len(all_ips) > 1 and ips:
+        same = len(ips) == len(all_ips)
+        parts.append(
+            f"on all {len(all_ips)} IPs"
+            if same
+            else "on " + ", ".join(ip.split("/")[-1] for ip in ips)
+        )
+    marks = [mark for i in found if (mark := _certificate(i))]
+    if marks:
+        parts.append(" and ".join(dict.fromkeys(marks)))
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def same_results(found: list[Item]) -> list[list[Item]]:
+    """Items grouped by check, rating and result, so a result repeated for each IP or
+    certificate is said once."""
+    out: dict[tuple[str, str, str], list[Item]] = {}
+    for item in found:
+        out.setdefault((base_id(item.id), item.severity, item.finding), []).append(item)
+    return list(out.values())
 
 
 def summary(items: list[Item]) -> str:
@@ -465,16 +580,9 @@ def summary(items: list[Item]) -> str:
             cert += " (wildcard)"
         parts.append(cert)
     counts: dict[Status, int] = {}
-    reported = {(i.id, i.finding) for i in items if base_id(i.id) != "cert_notAfter"}
-    for item in items:
-        if (item.id, item.finding) not in reported or not group_of(item):
-            continue
-        reported.discard((item.id, item.finding))
-        if item.severity in TESTSSL_LEVEL:
-            level = level_of(item)[0]
-            counts[level] = counts.get(level, 0) + 1
-    if wildcard_items(items):
-        counts[Status.INFO] = counts.get(Status.INFO, 0) + 1
+    for title, group in problems(items).items():
+        level = Status.INFO if title == WILDCARD else worst([level_of(i)[0] for i in group])
+        counts[level] = counts.get(level, 0) + 1
     shown = [f"{counts[s]} {s.value}" for s in SEVERITIES if counts.get(s)]
     parts.append(", ".join(shown) or "nothing rated LOW or worse")
     if "overall_grade" in by_id:
@@ -543,8 +651,11 @@ class TLSGoblin(Goblin):
         return result
 
     def _table(self, items: list[Item]) -> Table:
-        ips = {i.ip for i in items if i.ip}
-        shown = []
+        """One row per check and result. A result that is the same for every IP or certificate
+        is one row, not one each."""
+        ips = list(dict.fromkeys(i.ip for i in items if i.ip))
+        certificates = {mark for i in items if (mark := _certificate(i))}
+        merged: dict[tuple, list[Item]] = {}
         for item in [*items, *wildcard_items(items)]:
             place = _place(item)
             if place is None:
@@ -552,133 +663,154 @@ class TLSGoblin(Goblin):
             # One row per cipher category; individual ciphers only when rated LOW or worse.
             if item.id.startswith("cipher-") and item.severity not in PROBLEM | {"LOW"}:
                 continue
-            shown.append((place, item))
-        shown.sort(key=lambda pair: pair[0])
+            key = (place, _label(item), item.severity, _result(item))
+            merged.setdefault(key, []).append(item)
+        shown = sorted(merged.items(), key=lambda pair: pair[0][0])
         worst: dict[str, str] = {}
-        for (group, _position), item in shown:
+        for ((group, _position), _name, severity, _text), _items in shown:
             name = GROUPS[group][0]
-            if _rank(item.severity) < _rank(worst.get(name, "INFO")):
-                worst[name] = item.severity
+            if _rank(severity) < _rank(worst.get(name, "INFO")):
+                worst[name] = severity
+
+        def where(same: list[Item]) -> str:
+            found = list(dict.fromkeys(i.ip.split("/")[-1] for i in same))
+            return "all" if len(found) == len(ips) else ", ".join(found)
+
+        by_ip = len(ips) > 1 and any(where(same) != "all" for _key, same in shown)
         rows: list[list[str]] = []
         styles: list[list[str]] = []
-        for (group, _position), item in shown:
+        for ((group, _position), label, severity, text), same in shown:
             name = GROUPS[group][0]
-            colour = TESTSSL_STYLE.get(item.severity, "")
+            marks = list(dict.fromkeys(mark for i in same if (mark := _certificate(i))))
+            if marks and len(marks) < len(certificates):
+                label += f" ({' and '.join(marks)})"
+            colour = TESTSSL_STYLE.get(severity, "")
             group_colour = TESTSSL_STYLE.get(worst[name], "").removeprefix("bold ")
-            row = [name, _label(item), item.severity, _result(item)]
+            row = [name, label, severity, text]
             style = [f"bold {group_colour}".strip(), "", colour, colour]
-            if len(ips) > 1:
-                row.insert(1, item.ip.split("/")[-1])
+            if by_ip:
+                row.insert(1, where(same))
                 style.insert(1, "")
             rows.append(row)
             styles.append(style)
         columns = ["Group", "Check", "Rating", "Result"]
-        if len(ips) > 1:
+        if by_ip:
             columns.insert(1, "IP")
+        caption = (
+            "Rating and colour are testssl.sh's own, worst first: CRITICAL, HIGH, MEDIUM, "
+            "LOW, WARN, OK, INFO. FLAG is ProbeGoblin's own, testssl does not rate it."
+        )
+        if len(ips) > 1:
+            tested = ", ".join(ip.split("/")[-1] for ip in ips)
+            caption += (
+                f" IPs tested: {tested}." if by_ip else f" The same on every IP tested: {tested}."
+            )
         return Table(
             title="TLS (testssl.sh)",
             columns=columns,
             rows=rows,
             styles=styles,
-            caption=(
-                "Rating and colour are testssl.sh's own, worst first: CRITICAL, HIGH, MEDIUM, "
-                "LOW, WARN, OK, INFO. FLAG is ProbeGoblin's own, testssl does not rate it."
-            ),
+            caption=caption,
             grouped=True,
         )
 
     def _findings(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
+        """One finding per problem, however many IPs and certificates show it."""
+        kept = [i for i in assessed(items) if not _raised_elsewhere(ctx, i)]
+        rated = {t: g for t, g in problems(items).items() if t not in (CIPHERS, WILDCARD)}
         out: list[Finding] = []
-        seen: set[tuple[str, str]] = set()
-        ciphers: list[Item] = []
-        several_ips = len({i.ip for i in items}) > 1
-        # testssl gives BEAST as a verdict plus one BEAST_CBC_<protocol> item per protocol
-        # listing the CBC ciphers. They are one problem, so the ciphers join the verdict.
-        beast_ips = {i.ip for i in items if i.id == "BEAST"}
-        for item in items:
-            if item.id.startswith("BEAST_CBC_") and item.ip in beast_ips:
-                continue
-            group = group_of(item)
-            if group is None:
-                continue
-            if _raised_elsewhere(ctx, item):
-                continue
-            name, flag = group
-            base = base_id(item.id)
-            flag = VULN_FLAGS.get(base, flag)
-            key = (item.id, item.finding)
-            if key in seen:
-                continue
-            if base == "cert_notAfter" and any(
-                base_id(i.id) == "cert_expirationStatus" for i in items
-            ):
-                continue  # same problem as cert_expirationStatus, kept in the table only
-            seen.add(key)
-            observed = f"testssl {item.severity}: {item.finding}"
-            if item.ip and several_ips:
-                observed += f" ({item.ip.split('/')[-1]})"
-            if _certificate(item):
-                observed += f" ({_certificate(item)})"
-            if item.id == "BEAST":
-                observed += _beast_ciphers(items, item.ip)
-            if item.severity == "WARN":
+        for title, found in rated.items():
+            found = [i for i in found if i in kept]
+            if found:
+                out.append(self._problem(ctx, title, found, items))
+        for severity, status, why, said in (
+            (
+                "WARN",
+                Status.NOT_ASSESSED,
+                "testssl.sh could not complete this check.",
+                "Not assessed: ",
+            ),
+            ("OK", Status.OK, "Check passed.", ""),
+        ):
+            groups: dict[str, list[Item]] = {}
+            for item in kept:
+                if item.severity == severity:
+                    groups.setdefault(title_of(item), []).append(item)
+            for title, found in groups.items():
                 out.append(
                     self.finding(
-                        title=TITLES.get(base) or f"{name}: {_label(item)}",
-                        status=Status.NOT_ASSESSED,
+                        title=title,
+                        status=status,
                         affected_url=ctx.target,
-                        observed=f"Not assessed: {observed}",
-                        why_it_matters="testssl.sh could not complete this check.",
+                        observed=said + "\n".join(self._lines(found, items)),
+                        why_it_matters=why,
                     )
                 )
-                continue
-            if item.severity == "OK":
-                out.append(
-                    self.finding(
-                        title=TITLES.get(base) or f"{name}: {_label(item)}",
-                        status=Status.OK,
-                        affected_url=ctx.target,
-                        observed=observed,
-                        why_it_matters="Check passed.",
-                    )
-                )
-                continue
-            if item.severity not in TESTSSL_LEVEL:
-                continue
-            if item.id.startswith(("cipher-", "cipherlist_")):
-                ciphers.append(item)
-                continue
-            level, reason = level_of(item)
-            out.append(
-                self.finding(
-                    title=TITLES.get(base) or f"{name}: {_label(item)}",
-                    status=level,
-                    affected_url=ctx.target,
-                    observed=observed,
-                    why_it_matters=f"{_why(name, item)}\n{rating_line(item, level, reason)}",
-                    reproduce=[self.reproduce(ctx, flag)],
-                )
-            )
+        ciphers = problems(items).get(CIPHERS)
         if ciphers:
-            out.append(self._ciphers(ctx, ciphers, several_ips))
+            out.append(self._ciphers(ctx, ciphers, items))
         out.extend(self._wildcard(ctx, items))
         return out
 
-    def _ciphers(self, ctx: TargetContext, ciphers: list[Item], several_ips: bool) -> Finding:
-        """One finding for the weaker cipher groups and ciphers, at the worst level among them."""
-        levels = [level_of(c)[0] for c in ciphers]
+    @staticmethod
+    def _lines(found: list[Item], items: list[Item]) -> list[str]:
         lines = []
-        for item, level in zip(ciphers, levels, strict=True):
-            line = f"{level.name} (testssl {item.severity}) {_label(item)}: {_result(item)}"
-            if item.ip and several_ips:
-                line += f" ({item.ip.split('/')[-1]})"
+        for same in same_results(found):
+            line = f"testssl {same[0].severity}: {same[0].finding}{places(same, items)}"
+            if base_id(same[0].id) in ATTACK_ON and len(found) > len(same):
+                line = f"{_label(same[0])}, {line}"
+            if same[0].id == "BEAST":
+                line += "".join(dict.fromkeys(_beast_ciphers(items, i.ip) for i in same))
             lines.append(line)
+        return lines
+
+    def _problem(
+        self, ctx: TargetContext, title: str, found: list[Item], items: list[Item]
+    ) -> Finding:
+        levels = [level_of(item) for item in found]
+        level = worst([status for status, _reason in levels])
+        item, reason = next(
+            (i, why) for i, (status, why) in zip(found, levels, strict=True) if status == level
+        )
+        name, flag = group_of(item) or ("Other", "")
+        flag = VULN_FLAGS.get(base_id(item.id), flag)
         return self.finding(
-            title="Weaker ciphers offered",
-            status=worst(levels),
+            title=title,
+            status=level,
+            affected_url=ctx.target,
+            observed="\n".join(self._lines(found, items)),
+            why_it_matters=f"{_why(name, item)}\n{rating_line(item, level, reason)}",
+            reproduce=[self.reproduce(ctx, flag)],
+        )
+
+    def _ciphers(self, ctx: TargetContext, ciphers: list[Item], items: list[Item]) -> Finding:
+        """One finding for the weaker cipher groups and ciphers, at the worst level among them."""
+        lines = []
+        for same in same_results(ciphers):
+            item = same[0]
+            level = level_of(item)[0]
+            lines.append(
+                f"{level.name} (testssl {item.severity}) {_label(item)}: {_result(item)}"
+                + places(same, items)
+                + (
+                    "".join(dict.fromkeys(_beast_ciphers(items, i.ip) for i in same))
+                    if item.id == "BEAST"
+                    else ""
+                )
+            )
+        attacks = list(dict.fromkeys(base_id(c.id) for c in ciphers if c.id in ATTACK_ON))
+        return self.finding(
+            title=CIPHERS,
+            status=worst([level_of(c)[0] for c in ciphers]),
             affected_url=ctx.target,
             observed="\n".join(lines),
             why_it_matters=_why("Ciphers", ciphers[0])
+            + (
+                f" The attacks listed ({', '.join(attacks)}) depend on these ciphers, so removing "
+                "them fixes those too."
+                if attacks
+                else ""
+            )
             + "\nRating: each cipher keeps testssl.sh's rating, the finding takes the worst.",
             remediation="Disable CBC and other non-AEAD cipher suites; keep AES-GCM and "
             "ChaCha20-Poly1305 with ECDHE.",
@@ -686,7 +818,8 @@ class TLSGoblin(Goblin):
                 self.reproduce(ctx, flag)
                 for flag, prefix in (("-s", "cipherlist_"), ("-E", "cipher-"))
                 if any(c.id.startswith(prefix) for c in ciphers)
-            ],
+            ]
+            + [self.reproduce(ctx, VULN_FLAGS[attack]) for attack in attacks],
         )
 
     def _wildcard(self, ctx: TargetContext, items: list[Item]) -> list[Finding]:
@@ -696,9 +829,9 @@ class TLSGoblin(Goblin):
         names: list[str] = []
         for item in found:
             names += [n for n in item.finding.split(", ") if n not in names]
-        observed = f"Certificate names {', '.join(names)}"
-        if len({i.ip for i in items}) > 1:
-            observed += f" (on {', '.join(i.ip.split('/')[-1] for i in found)})"
+        observed = f"Certificate names {', '.join(names)}{places(found, items)}"
+        rated = any(base_id(i.id) == "cert_trust_wildcard" for i in items)
+        rating = "testssl.sh rates it LOW" if rated else "testssl.sh does not rate wildcards"
         parts = urlsplit(ctx.target)
         host = parts.hostname or ctx.host
         connect = ctx.settings.pinned_ip or host
@@ -706,7 +839,7 @@ class TLSGoblin(Goblin):
             connect = f"[{connect}]"
         return [
             self.finding(
-                title="Wildcard certificate in use",
+                title=WILDCARD,
                 status=Status.INFO,
                 affected_url=ctx.target,
                 observed=observed,
@@ -714,7 +847,7 @@ class TLSGoblin(Goblin):
                     "A wildcard certificate is valid for every host one level under its domain, "
                     "and its private key is usually copied to each server that uses it. A key "
                     "stolen from any of those servers lets an attacker impersonate all of them."
-                    "\nRating: testssl.sh does not rate wildcards, raised here as INFO."
+                    f"\nRating: {rating}, raised here as INFO."
                 ),
                 remediation=(
                     "Use certificates that name specific hosts where practical. Where a wildcard "
@@ -755,9 +888,12 @@ def _raised_elsewhere(ctx: TargetContext, item: Item) -> bool:
 
 
 def _certificate(item: Item) -> str:
-    """'certificate 2' for an id ending in ' <hostCert#2>'."""
-    match = re.search(r"<hostCert#(\d+)>", item.id)
-    return f"certificate {match.group(1)}" if match else ""
+    """'certificate 2' for ' <hostCert#2>' in an id, 'intermediate 1' for ' <#1>'."""
+    parts = [
+        f"{'certificate' if host else 'intermediate'} {number}"
+        for host, number in NUMBERED.findall(item.id)
+    ]
+    return ", ".join(parts)
 
 
 def _beast_ciphers(items: list[Item], ip: str) -> str:
@@ -782,8 +918,7 @@ def _label(item: Item) -> str:
         return f"Server picks the cipher ({item.id.split('-')[-1]})"
     if item.id.startswith("BEAST_CBC_"):
         return f"BEAST CBC ciphers ({item.id.removeprefix('BEAST_CBC_')})"
-    label = LABELS.get(base_id(item.id), base_id(item.id))
-    return f"{label} ({_certificate(item)})" if _certificate(item) else label
+    return LABELS.get(base_id(item.id), base_id(item.id))
 
 
 def _result(item: Item) -> str:

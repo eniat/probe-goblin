@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from probegoblin.core.context import TargetContext
-from probegoblin.core.models import ModuleResult, Page, Status
+from probegoblin.core.models import Finding, ModuleResult, Page, Status
 from probegoblin.core.registry import Goblin
 
 TOKEN_NAME = re.compile(
@@ -48,13 +48,11 @@ class CompressionGoblin(Goblin):
         if not pages:
             result.not_assessed_reason = "no HTML pages returned"
             return result
+        compressed: list[tuple[str, str]] = []  # (URL, encoding)
+        tokens: list[tuple[str, str, str]] = []  # (URL, encoding, token)
         for page in pages:
             url = page.final_url or page.url
             encoding = page.header("content-encoding")
-            reproduce = [
-                ctx.curl(url, "-s", "-o /dev/null", "-D -", "-H 'Accept-Encoding: gzip, br'")
-                + " | grep -i '^content-encoding:'"
-            ]
             if not encoding or encoding.lower() == "identity":
                 result.findings.append(
                     self.finding(
@@ -66,40 +64,69 @@ class CompressionGoblin(Goblin):
                     )
                 )
                 continue
-            result.findings.append(
-                self.finding(
-                    title=f"HTTP compression enabled ({encoding})",
-                    status=Status.OBSERVATION,
-                    affected_url=url,
-                    observed=f"Content-Encoding: {encoding}",
-                    why_it_matters="Not a problem by itself. It is one precondition for BREACH.",
-                    reproduce=reproduce,
-                )
-            )
+            compressed.append((url, encoding))
             token = csrf_token(ctx, page)
             if token:
-                result.findings.append(
-                    self.finding(
-                        title="BREACH conditions may be present",
-                        status=Status.INFO,
-                        affected_url=url,
-                        observed=f"Compressed ({encoding}) response contains a secret token "
-                        f"({token})",
-                        why_it_matters=(
-                            "If attacker-controlled input is reflected in the same compressed "
-                            "response, the token may be recoverable from response sizes."
-                        ),
-                        remediation=(
-                            "Mask tokens per response (XOR with a random value), or disable "
-                            "compression for responses containing secrets."
-                        ),
-                        reproduce=reproduce,
-                        manual_steps=[
-                            "Check whether any request input is reflected in this response.",
-                            "Check whether the token changes on every response.",
-                            "Only report BREACH if reflection and a static token are both present.",
-                        ],
-                        references=["https://www.breachattack.com/"],
-                    )
-                )
+                tokens.append((url, encoding, token))
+        if tokens:
+            result.findings.append(self._breach(ctx, compressed, tokens))
+        elif compressed:
+            result.findings.append(self._compressed(ctx, compressed))
         return result
+
+    @staticmethod
+    def _reproduce(ctx: TargetContext, url: str) -> list[str]:
+        return [
+            ctx.curl(url, "-s", "-o /dev/null", "-D -", "-H 'Accept-Encoding: gzip, br'")
+            + " | grep -i '^content-encoding:'"
+        ]
+
+    def _compressed(self, ctx: TargetContext, pages: list[tuple[str, str]]) -> Finding:
+        encodings = ", ".join(dict.fromkeys(encoding for _url, encoding in pages))
+        return self.finding(
+            title=f"HTTP compression enabled ({encodings})",
+            status=Status.OBSERVATION,
+            affected_url=pages[0][0],
+            observed="\n".join(f"Content-Encoding: {e} on {url}" for url, e in pages),
+            why_it_matters="Not a problem by itself. It is one precondition for BREACH.",
+            reproduce=self._reproduce(ctx, pages[0][0]),
+        )
+
+    def _breach(
+        self,
+        ctx: TargetContext,
+        compressed: list[tuple[str, str]],
+        tokens: list[tuple[str, str, str]],
+    ) -> Finding:
+        """Compression and a secret in the same response are one finding; compressed pages
+        without a secret are only mentioned."""
+        lines = [
+            f"Compressed ({encoding}) response contains a secret token ({token}): {url}"
+            for url, encoding, token in tokens
+        ]
+        with_token = {url for url, _encoding, _token in tokens}
+        rest = [url for url, _encoding in compressed if url not in with_token]
+        if rest:
+            lines.append(f"Also compressed, no token seen: {', '.join(rest)}")
+        return self.finding(
+            title="BREACH conditions may be present",
+            status=Status.INFO,
+            affected_url=tokens[0][0],
+            observed="\n".join(lines),
+            why_it_matters=(
+                "HTTP compression is enabled on responses that hold a secret. If "
+                "attacker-controlled input is reflected in the same compressed response, the "
+                "token may be recoverable from response sizes."
+            ),
+            remediation=(
+                "Mask tokens per response (XOR with a random value), or disable compression for "
+                "responses containing secrets."
+            ),
+            reproduce=self._reproduce(ctx, tokens[0][0]),
+            manual_steps=[
+                "Check whether any request input is reflected in this response.",
+                "Check whether the token changes on every response.",
+                "Only report BREACH if reflection and a static token are both present.",
+            ],
+            references=["https://www.breachattack.com/"],
+        )

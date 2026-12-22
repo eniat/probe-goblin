@@ -449,7 +449,7 @@ def test_outdated_bundled_copy_names_the_current_global_one():
 
 
 @respx.mock
-def test_filename_alone_never_gives_a_version():
+def test_version_only_in_the_file_name_is_shown_but_unconfirmed():
     intel_routes()
     plain = make_page(
         f"{TARGET}js/jquery-1.12.4.min.js",
@@ -462,10 +462,36 @@ def test_filename_alone_never_gives_a_version():
     ctx.store.js = [plain]
     result = run(JSGoblin().run(ctx))
     row = [r for r in result.tables[0].rows if r[0] == "jQuery"][0]
-    assert row[1] == "Unknown" and "suggests 1.12.4, which the file does not hold" in row[2]
-    assert not titles(
-        result, Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.MANUAL_CHECK
+    assert row[1] == "1.12.4"
+    # Never rated on the name alone: what it would mean is left to a manual check.
+    assert not titles(result, Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW)
+    assert "jQuery: version unknown" not in titles(result, Status.OBSERVATION)
+    checks = [f for f in result.findings if f.status == Status.MANUAL_CHECK]
+    assert any("only in the file's name" in (f.observed or "") for f in checks)
+
+
+@respx.mock
+def test_libraries_without_a_version_are_one_finding_and_the_file_name_counts():
+    intel_routes()
+    body = (
+        f'<script src="{TARGET}js/slick-1.8.1.min.js"></script>'
+        f'<script src="{TARGET}js/select2.min.js"></script>'
+        f'<script src="{TARGET}js/moment.min.js"></script>'
+        f'<script src="{TARGET}js/imagesloaded.pkgd.min.js"></script>'
     )
+    respx.get(url__startswith=f"{TARGET}js/").respond(
+        200, headers={"Content-Type": "application/javascript"}, text="var x = 1;"
+    )
+    ctx = make_ctx([make_page(TARGET, body=body, source="landing")])
+    result = run(JSGoblin().run(ctx))
+    rows = {r[0]: r[1] for r in result.tables[0].rows}
+    assert rows["Slick"] == "1.8.1"
+    unknown = [name for name, version in rows.items() if version == "Unknown"]
+    assert len(unknown) > 1
+    (found,) = [f for f in result.findings if "no version found" in f.title]
+    assert found.status == Status.OBSERVATION and "Slick" not in found.observed
+    assert all(f"{name} in " in found.observed for name in unknown)
+    assert not any(f.title.endswith(": version unknown") for f in result.findings)
 
 
 def test_jsgoblin_without_browser_reports_runtime_not_assessed():
@@ -585,7 +611,19 @@ def test_clickjack_uses_frame_results():
         frames=[FrameResult(TARGET, "framed", "page rendered inside the frame")]
     )
     result = run(ClickjackGoblin().run(ctx))
-    assert "Framing confirmed in Chromium" in titles(result, Status.LOW)
+    # One finding: the headers allow framing, and Chromium did frame it.
+    assert titles(result, Status.LOW) == {"Page can be framed (no clickjacking protection)"}
+    (finding,) = [f for f in result.findings if f.status == Status.LOW]
+    assert f"Confirmed in Chromium, loaded in an iframe: {TARGET}" in finding.observed
+    assert len(finding.manual_steps) == 1  # opening the PoC is already done
+
+
+def test_framing_against_the_headers_is_still_its_own_finding():
+    page = make_page(TARGET, headers=[("X-Frame-Options", "DENY")], source="landing")
+    ctx = make_ctx([page])
+    ctx.browser = BrowserData(frames=[FrameResult(TARGET, "framed", "page rendered")])
+    result = run(ClickjackGoblin().run(ctx))
+    assert titles(result, Status.LOW) == {"Framing confirmed in Chromium"}
 
 
 # TechnologyGoblin and NVD

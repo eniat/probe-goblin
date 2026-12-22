@@ -78,7 +78,11 @@ def test_tls_module_with_real_output(tmp_path, monkeypatch):
         .observed.splitlines()[0]
         .startswith("LOW (testssl LOW) Obsoleted ciphers (CBC, no AEAD): offered")
     )
-    assert ciphers[0].observed.count("\n") == 2  # the CBC group and both CBC ciphers
+    lines = ciphers[0].observed.splitlines()
+    assert len(lines) == 4  # the CBC group, both CBC ciphers, and the attack on them
+    assert lines[3].startswith("LOW (testssl LOW) LUCKY13: ")
+    assert f"testssl -L {TARGET}" in ciphers[0].reproduce
+    assert not any("LUCKY13" in f.title for f in result.findings if f.status != Status.OK)
     assert not any("cipherlist_" in f.title for f in result.findings)
     assert result.tables[0].rows
 
@@ -302,6 +306,17 @@ def test_methods_only_sends_options():
 
 
 @respx.mock
+def test_methods_are_one_finding_across_urls():
+    respx.options(TARGET).respond(200, headers={"Allow": "GET, PUT"})
+    respx.options(f"{TARGET}api").respond(200, headers={"Allow": "GET, PUT"})
+    ctx = make_ctx([make_page(TARGET, source="landing"), make_page(f"{TARGET}api", body="{}")])
+    ctx.settings.api_paths = ["/api"]
+    result = run(MethodsGoblin().run(ctx))
+    (hit,) = [f for f in result.findings if f.status == Status.MANUAL_CHECK]
+    assert hit.observed == f"OPTIONS 200: PUT\nAlso on: {TARGET}api"
+
+
+@respx.mock
 def test_methods_safe_set_is_ok():
     respx.options(TARGET).respond(204, headers={"Allow": "GET, HEAD, OPTIONS"})
     result = run(MethodsGoblin().run(landing_ctx()))
@@ -328,6 +343,18 @@ def test_direct_ip_access():
     assert rows["http://192.0.2.10/"] == "serves the same application"
     assert rows["https://192.0.2.10/"].startswith("responds with different content")
     assert "Direct IP access possible, serves the same application" in titles(result, Status.INFO)
+
+
+@respx.mock
+def test_direct_ip_is_one_finding():
+    for ip in ("192.0.2.10", "192.0.2.11"):
+        respx.get(f"http://{ip}/").respond(200, html="<title>Home</title>")
+        respx.get(f"https://{ip}/").respond(200, html="<title>Home</title>")
+    ctx = landing_ctx()
+    ctx.ips = ctx.client.scope.ips = ["192.0.2.10", "192.0.2.11"]
+    result = run(IPGoblin().run(ctx))
+    (hit,) = [f for f in result.findings if f.status == Status.INFO]
+    assert "https://192.0.2.10/, http://192.0.2.11/, https://192.0.2.11/" in hit.observed
 
 
 # Order
@@ -438,9 +465,116 @@ def test_tls_known_checks_are_in_their_group_with_a_plain_name():
     rows = tls_rows(items)
     assert rows == {tls_module.LABELS[id_]: group for id_, group in KNOWN.items()}
     found = TLSGoblin()._findings(landing_ctx(), items)
-    assert len(found) == len(KNOWN) and all(f.status == Status.MEDIUM for f in found)
+    assert len(found) == len(KNOWN)
+    levels = {f.title: f.status for f in found}
+    assert levels.pop("No DNS CAA record") == Status.OBSERVATION
+    assert levels.pop("Forward secrecy: Post-quantum key exchange") == Status.INFO
+    assert set(levels.values()) == {Status.MEDIUM}
     # Unrated, they would only bury the rest of the table.
     assert tls_rows(tls_items(*[(id_, "INFO", "x") for id_ in KNOWN])) == {}
+
+
+def tls_found(items):
+    out = TLSGoblin()._findings(landing_ctx(), items)
+    return {f.title: f for f in out if f.status != Status.OK}
+
+
+def test_tls_wildcard_trust_is_not_a_hostname_mismatch():
+    # testssl puts the certificate number in the middle of this id when a server has several.
+    items = tls_items(
+        ("cert_subjectAltName <hostCert#1>", "INFO", "*.example.com example.com"),
+        ("cert_trust <hostCert#1>", "OK", "Ok via SAN wildcard (same w/o SNI)"),
+        ("cert_trust <hostCert#1>_wildcard", "LOW", "trust is via wildcard"),
+        ("cert_subjectAltName <hostCert#2>", "INFO", "*.example.com example.com"),
+        ("cert_trust <hostCert#2>", "OK", "Ok via SAN wildcard (same w/o SNI)"),
+        ("cert_trust <hostCert#2>_wildcard", "LOW", "trust is via wildcard"),
+    )
+    found = tls_found(items)
+    assert set(found) == {"Wildcard certificate in use"}
+    assert found["Wildcard certificate in use"].status == Status.INFO
+    single = tls_items(("cert_trust_wildcard", "LOW", "trust is via wildcard"))
+    assert set(tls_found(single)) == {"Wildcard certificate in use"}
+    assert "Other" not in tls_rows(single).values()
+
+
+def test_tls_hostname_finding_says_what_testssl_says():
+    no = tls_items(("cert_trust", "HIGH", "certificate does not match supplied URI"))
+    assert tls_found(no)["Certificate does not match the hostname"].status == Status.MEDIUM
+    cn = tls_items(("cert_trust", "HIGH", "via CN only (same w/o SNI)"))
+    assert set(tls_found(cn)) == {"Certificate names the host in its common name only"}
+
+
+def test_tls_same_result_on_every_ip_and_certificate_is_said_once():
+    items = [
+        tls_module.Item(id=id_, ip=ip, severity=severity, finding=finding)
+        for ip in ("a/192.0.2.1", "a/192.0.2.2")
+        for id_, severity, finding in (
+            ("TLS1", "LOW", "offered (deprecated)"),
+            ("cert_keySize <hostCert#1>", "INFO", "RSA 2048 bits"),
+            ("cert_keySize <hostCert#2>", "INFO", "EC 256 bits"),
+            ("cert_revocation <hostCert#1>", "HIGH", "neither CRL nor OCSP URI provided"),
+            ("cert_revocation <hostCert#2>", "HIGH", "neither CRL nor OCSP URI provided"),
+        )
+    ]
+    found = TLSGoblin()._findings(landing_ctx(), items)
+    assert sorted(f.title for f in found) == [
+        "No certificate revocation information",
+        "TLS 1.0 offered",
+    ]
+    old = next(f for f in found if f.title == "TLS 1.0 offered")
+    assert old.observed == "testssl LOW: offered (deprecated) (on all 2 IPs)"
+    revocation = next(f for f in found if f != old)
+    assert revocation.observed.endswith("(on all 2 IPs, certificate 1 and certificate 2)")
+    table = TLSGoblin()._table(items)
+    assert "IP" not in table.columns and "same on every IP" in table.caption
+    assert [r[1] for r in table.rows] == [
+        "TLS 1.0",
+        "Key size (certificate 1)",
+        "Key size (certificate 2)",
+        "Revocation (CRL or OCSP)",
+    ]
+    rc4 = tls_module.Item(id="RC4", ip="a/192.0.2.2", severity="HIGH", finding="VULNERABLE")
+    table = TLSGoblin()._table([*items, rc4])
+    assert {r[2]: r[1] for r in table.rows}["RC4"] == "192.0.2.2"
+    assert {r[2]: r[1] for r in table.rows}["TLS 1.0"] == "all"
+
+
+def test_tls_forward_secrecy_is_info_unless_testssl_rates_a_detail_badly():
+    items = tls_items(
+        ("FS", "MEDIUM", "No ciphers supporting Forward Secrecy offered"),
+        ("FS_KEMs", "MEDIUM", "No KEMs offered"),
+        ("FS_TLS12_sig_algs", "LOW", "RSA+SHA1"),
+        ("DH_groups", "HIGH", "768 bits"),
+    )
+    levels = {t: f.status for t, f in tls_found(items).items()}
+    assert levels["Forward secrecy"] == Status.INFO
+    assert levels["Forward secrecy: Post-quantum key exchange"] == Status.INFO
+    assert levels["Forward secrecy: TLS 1.2 signature algorithms"] == Status.INFO
+    assert levels["Forward secrecy: DH groups"] == Status.HIGH
+
+
+def test_tls_attacks_join_the_cipher_or_protocol_they_need():
+    found = tls_found(
+        tls_items(
+            ("SSLv3", "CRITICAL", "offered"),
+            ("cipherlist_3DES_IDEA", "MEDIUM", "offered"),
+            ("SWEET32", "LOW", "uses 64 bit block ciphers"),
+            ("RC4", "HIGH", "VULNERABLE, Detected ciphers: RC4-SHA"),
+            ("POODLE_SSL", "HIGH", "VULNERABLE, uses SSLv3+CBC"),
+            ("BEAST_CBC_TLS1", "MEDIUM", "AES128-SHA"),
+            ("BEAST", "LOW", "VULNERABLE -- but also supports higher protocols"),
+        )
+    )
+    assert set(found) == {"SSLv3 offered", "Weaker ciphers offered"}
+    assert found["SSLv3 offered"].status == Status.HIGH
+    assert "POODLE (SSLv3), testssl HIGH: VULNERABLE" in found["SSLv3 offered"].observed
+    ciphers = found["Weaker ciphers offered"]
+    assert ciphers.status == Status.MEDIUM
+    assert all(name in ciphers.observed for name in ("SWEET32", "RC4", "BEAST"))
+    assert "CBC ciphers on TLS 1.0: AES128-SHA" in ciphers.observed
+    # On its own, nothing is lost.
+    alone = tls_found(tls_items(("SWEET32", "LOW", "uses 64 bit block ciphers")))
+    assert set(alone) == {"Vulnerabilities: SWEET32"}
 
 
 def test_tls_unknown_rated_result_is_never_lost():

@@ -52,7 +52,6 @@ def error_keys(data, depth: int = 0) -> list[str]:
 
 
 # CORS findings worth pointing to from the API section.
-CORS_PROBLEMS = (Status.CRITICAL, Status.HIGH, Status.MEDIUM, Status.LOW, Status.MANUAL_CHECK)
 
 
 class APIGoblin(Goblin):
@@ -86,18 +85,6 @@ class APIGoblin(Goblin):
         for page in pages:
             result.findings.extend(self._document(ctx, page))
         result.findings.extend(await self._graphql(ctx, pages))
-        cors = ctx.results.get("CORSGoblin")
-        if cors and any(f.status in CORS_PROBLEMS for f in cors.findings):
-            ids = ", ".join(f.finding_id for f in cors.findings if f.status in CORS_PROBLEMS)
-            result.findings.append(
-                self.finding(
-                    title="CORS results for API paths",
-                    status=Status.OBSERVATION,
-                    affected_url=pages[0].url,
-                    observed=f"See CORSGoblin {ids}",
-                    why_it_matters="Reported once, under CORSGoblin.",
-                )
-            )
         if not result.findings:
             result.findings.append(
                 self.finding(

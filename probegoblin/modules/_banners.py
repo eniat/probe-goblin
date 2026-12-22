@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import unquote, urlsplit
 
 from probegoblin.core import jsruntime
 from probegoblin.modules import _fingerprints as fingerprints
@@ -226,6 +227,50 @@ def _found(title: str, found: tuple[str | None, str], version: str, raw: str) ->
 def part_of(name: str, library: str) -> bool:
     """A banner naming a piece of a library: "Swiper React", "Bootstrap alert.js"."""
     return _normal(name).startswith(_normal(FILE_SUFFIX.sub("", library)))
+
+
+# "slick-1.8.1.min.js", "jquery.fancybox-3.5.7.js", "bootstrap@4.6.2"
+NAMED = re.compile(
+    r"^(?P<name>[A-Za-z][\w.@ -]*?)[-_.@ ]v?(?P<version>\d+\.\d+(?:\.\d+)*"
+    r"(?:-(?:alpha|beta|rc|pre|dev)[\w.]*?)?)"
+    r"(?:[-_.](?:min|bundle|pkgd|slim|umd|all|full|prod|production|pack|packed|custom))*$",
+    re.I,
+)
+PLAIN_VERSION = re.compile(r"^v?(\d+\.\d+(?:\.\d+)*(?:-[\w.]+)?)$")
+
+
+def _library(name: str) -> tuple[str | None, str] | None:
+    """The library a file or folder is named after, from ProbeGoblin's curated names only."""
+    bare = FILE_SUFFIX.sub("", name)
+    for form in (bare, re.sub(r"^jquery[.-]", "", bare, flags=re.I)):
+        key = _normal(form)
+        if key in _known() and key not in PLAIN_WORDS:
+            return _known()[key]
+    return None
+
+
+def named_version(url: str) -> tuple[str, str, str] | None:
+    """(npm package, display name, version) when a script's own file name states its version
+    (slick-1.8.1.min.js), or the folder of the same name above it does (slick/1.8.1/slick.js,
+    slick@1.8.1/slick.min.js). A version anywhere else in the URL is not the library's."""
+    parts = [unquote(p) for p in urlsplit(url).path.split("/") if p]
+    if not parts or not parts[-1].lower().endswith((".js", ".mjs")):
+        return None
+    stem = re.sub(r"\.m?js$", "", parts[-1], flags=re.I)
+    own = NAMED.match(stem)
+    library = _library(own.group("name") if own else stem)
+    if library is None or library[0] is None:
+        return None
+    if own:
+        return library[0], library[1], own.group("version")
+    for index, folder in enumerate(parts[:-1]):
+        named = NAMED.match(folder)
+        if named and _library(named.group("name")) == library:
+            return library[0], library[1], named.group("version")
+        after = PLAIN_VERSION.match(parts[index + 1])
+        if after and _library(folder) == library:
+            return library[0], library[1], after.group(1)
+    return None
 
 
 def read_banners(text: str) -> list[Banner]:

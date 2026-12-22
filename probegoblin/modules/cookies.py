@@ -1,4 +1,4 @@
-"""CookieGoblin: assesses every cookie the target set, one by one, with purpose in mind."""
+"""CookieGoblin: assesses every cookie the target set, with purpose in mind."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import httpx
 
 from probegoblin.core import cookies as cookielib
 from probegoblin.core.context import TargetContext
+from probegoblin.core.findings import one_per_site
 from probegoblin.core.htmlparse import Form, HtmlInfo, parse_html
-from probegoblin.core.models import Finding, ModuleResult, Status, Table
+from probegoblin.core.models import Finding, ModuleResult, Status, Table, worst
 from probegoblin.core.registry import Goblin
 from probegoblin.core.secrets import mask
 
@@ -64,6 +65,22 @@ class SeenCookie:
         return cookielib.purpose(self.cookie.name)
 
 
+@dataclass
+class Problem:
+    """One thing wrong with one cookie. what and why are the same for every cookie with it."""
+
+    entry: SeenCookie
+    status: Status
+    what: str
+    why: str
+    fix: str | None
+    detail: str = ""  # what is particular to this cookie, after what
+
+
+SESSION_TITLE = "Session cookies with missing or weak attributes"
+OTHER_TITLE = "Other cookies with missing or weak attributes"
+
+
 def collect(ctx: TargetContext) -> dict[str, SeenCookie]:
     seen: dict[str, SeenCookie] = {}
     for page in ctx.store.all_pages():
@@ -77,7 +94,8 @@ def collect(ctx: TargetContext) -> dict[str, SeenCookie]:
                 if entry is None:
                     seen[cookie.name] = SeenCookie(cookie, [hop.url], [cookie])
                     continue
-                if hop.url not in entry.urls:
+                # The made-up URLs of the not-found check say nothing about the site.
+                if hop.url not in entry.urls and page.source != "baseline":
                     entry.urls.append(hop.url)
                 if all(v.signature() != cookie.signature() for v in entry.variants):
                     entry.variants.append(cookie)
@@ -141,8 +159,8 @@ class CookieGoblin(Goblin):
                 ],
             )
         )
-        result.findings.extend(self._remember_me(ctx))
-        result.findings.extend(self._password_autocomplete(ctx))
+        result.findings.extend(one_per_site(self._remember_me(ctx)))
+        result.findings.extend(one_per_site(self._password_autocomplete(ctx)))
         result.findings.extend(self._token_in_url(ctx))
         if not seen:
             if not result.findings[1:]:
@@ -150,6 +168,7 @@ class CookieGoblin(Goblin):
             return result
         sessions = []
         rows = []
+        problems: list[Problem] = []
         for entry in seen.values():
             cookie = entry.cookie
             purpose = entry.purpose
@@ -168,7 +187,18 @@ class CookieGoblin(Goblin):
                     "browser" if cookie.from_browser else "Set-Cookie",
                 ]
             )
-            result.findings.extend(self._assess(ctx, entry))
+            found, passed = self._assess(entry)
+            problems.extend(found)
+            for _ in range(passed):
+                result.findings.append(
+                    self.finding(
+                        title=f"Cookie {cookie.name}",
+                        status=Status.OK,
+                        affected_url=cookie.source_url,
+                        why_it_matters="Check passed.",
+                    )
+                )
+        result.findings.extend(self._grouped(ctx, problems))
         result.tables.append(
             Table(
                 title="Cookies",
@@ -357,227 +387,193 @@ class CookieGoblin(Goblin):
                 )
         return out
 
-    def _make(
-        self,
-        ctx: TargetContext,
-        entry: SeenCookie,
-        status: Status,
-        title: str,
-        why: str,
-        fix: str | None,
-        expected: str | None = None,
-    ) -> Finding:
-        cookie = entry.cookie
-        url = cookie.source_url
-        observed = f"{_redacted(cookie)} ({entry.purpose} cookie)"
-        if len(entry.urls) > 1:
-            observed += f"\nSet on: {', '.join(entry.urls[:5])}"
-        reproduce = []
-        if not cookie.from_browser:
-            pattern = re.escape(cookie.name).replace("'", "")
-            reproduce.append(
-                ctx.curl(url, "-s", "-o /dev/null", "-D -") + f" | grep -i 'set-cookie: {pattern}='"
+    def _grouped(self, ctx: TargetContext, problems: list[Problem]) -> list[Finding]:
+        """One finding for the session cookies and one for the rest, each listing every cookie
+        with what is wrong with it, at the worst level among them."""
+        out: list[Finding] = []
+        for title, session in ((SESSION_TITLE, True), (OTHER_TITLE, False)):
+            found = [p for p in problems if (p.entry.purpose == cookielib.SESSION) == session]
+            if not found:
+                continue
+            cookies: dict[str, list[Problem]] = {}
+            whys: dict[str, tuple[str, list[str]]] = {}
+            fixes: dict[str, list[str]] = {}
+            for problem in found:
+                name = problem.entry.cookie.name
+                cookies.setdefault(name, []).append(problem)
+                _why, names = whys.setdefault(problem.what, (problem.why, []))
+                names.append(name)
+                if problem.fix:
+                    fixes.setdefault(problem.fix, []).append(name)
+            lines, reproduce = [], []
+            for name, its in cookies.items():
+                entry = its[0].entry
+                kind = "" if session else f" ({entry.purpose} cookie)"
+                lines.append(f"{name}{kind}: {', '.join(p.what + p.detail for p in its)}")
+                lines.append(f"  {_redacted(entry.cookie)}")
+                if len(entry.urls) > 1:
+                    lines.append(f"  Set on: {', '.join(entry.urls[:5])}")
+                reproduce.append(self._reproduce(ctx, entry.cookie))
+            several = len(cookies) > 1
+            out.append(
+                self.finding(
+                    title=title,
+                    status=worst([p.status for p in found]),
+                    affected_url=found[0].entry.cookie.source_url,
+                    observed="\n".join(lines),
+                    expected="Secure; HttpOnly; SameSite=Lax or Strict" if session else None,
+                    why_it_matters="\n".join(
+                        f"{what[0].upper()}{what[1:]}: {why}" for what, (why, _n) in whys.items()
+                    ),
+                    remediation="\n".join(
+                        fix + (f" ({', '.join(names)})" if several else "")
+                        for fix, names in fixes.items()
+                    )
+                    or None,
+                    reproduce=list(dict.fromkeys(reproduce)),
+                    references=[MDN],
+                )
             )
-        else:
-            reproduce.append(
-                f"Open {url} in a browser, then DevTools > Application > Cookies > {cookie.name}"
-            )
-        return self.finding(
-            title=title,
-            status=status,
-            affected_url=url,
-            observed=observed,
-            expected=expected,
-            why_it_matters=why,
-            remediation=fix,
-            reproduce=reproduce,
-            references=[MDN],
-        )
+        return out
 
-    def _assess(self, ctx: TargetContext, entry: SeenCookie) -> list[Finding]:
+    @staticmethod
+    def _reproduce(ctx: TargetContext, cookie: cookielib.SetCookie) -> str:
+        url = cookie.source_url
+        if cookie.from_browser:
+            return f"Open {url} in a browser, then DevTools > Application > Cookies > {cookie.name}"
+        pattern = re.escape(cookie.name).replace("'", "")
+        return ctx.curl(url, "-s", "-o /dev/null", "-D -") + f" | grep -i 'set-cookie: {pattern}='"
+
+    @staticmethod
+    def _assess(entry: SeenCookie) -> tuple[list[Problem], int]:
+        """What is wrong with one cookie, and how many checks it passed."""
         cookie = entry.cookie
         purpose = entry.purpose
-        name = cookie.name
-        out: list[Finding] = []
+        out: list[Problem] = []
         sensitive = purpose in SENSITIVE
         # Attribute problems are LOW on the cookie that holds the session, INFO on any other.
         level = Status.LOW if purpose == cookielib.SESSION else Status.INFO
         https = httpx.URL(cookie.source_url).scheme == "https"
         checks = 0
 
+        def problem(status: Status, what: str, why: str, fix: str | None, detail: str = "") -> None:
+            out.append(Problem(entry, status, what, why, fix, detail))
+
         if https and not cookie.secure:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    level,
-                    f"Cookie {name} without Secure",
-                    "The browser will also send it over plain HTTP, where it can be read in "
-                    "transit." + ("" if sensitive else " Low impact for this kind of cookie."),
-                    "Add the Secure attribute.",
-                    "Secure",
-                )
+            problem(
+                level,
+                "no Secure",
+                "the browser will also send it over plain HTTP, where it can be read in transit."
+                + ("" if sensitive else " Low impact for this kind of cookie."),
+                "Add the Secure attribute.",
             )
         else:
             checks += 1
 
-        if not cookie.httponly:
-            if purpose == cookielib.SESSION:
-                out.append(
-                    self._make(
-                        ctx,
-                        entry,
-                        Status.LOW,
-                        f"Session cookie {name} without HttpOnly",
-                        "Script on the page, including injected script, can read the session "
-                        "cookie.",
-                        "Add the HttpOnly attribute.",
-                        "HttpOnly",
-                    )
-                )
-            elif purpose == cookielib.UNKNOWN:
-                out.append(
-                    self._make(
-                        ctx,
-                        entry,
-                        Status.INFO,
-                        f"Cookie {name} without HttpOnly",
-                        "Readable by script. Matters only if the cookie holds something "
-                        "sensitive; its purpose could not be determined.",
-                        "Add HttpOnly unless client-side script needs to read it.",
-                    )
-                )
-            else:
-                checks += 1
+        if not cookie.httponly and purpose == cookielib.SESSION:
+            problem(
+                Status.LOW,
+                "no HttpOnly",
+                "script on the page, including injected script, can read the session cookie.",
+                "Add the HttpOnly attribute.",
+            )
+        elif not cookie.httponly and purpose == cookielib.UNKNOWN:
+            problem(
+                Status.INFO,
+                "no HttpOnly",
+                "readable by script. Matters only if the cookie holds something sensitive; its "
+                "purpose could not be determined.",
+                "Add HttpOnly unless client-side script needs to read it.",
+            )
         else:
             checks += 1
 
         samesite = cookie.samesite
-        if samesite is not None and samesite.lower() not in ("strict", "lax", "none"):
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    level,
-                    f"Cookie {name} has an invalid SameSite value",
-                    "Browsers treat an unknown value as if SameSite were absent.",
-                    "Use Strict, Lax or None.",
-                    "SameSite=Strict or SameSite=Lax",
-                )
+        lowered = (samesite or "").lower()
+        if samesite is not None and lowered not in ("strict", "lax", "none"):
+            problem(
+                level,
+                "invalid SameSite value",
+                "browsers treat an unknown value as if SameSite were absent.",
+                "Use SameSite=Strict, Lax or None.",
             )
-        elif samesite is not None and samesite.lower() == "none" and not cookie.secure:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    level,
-                    f"Cookie {name} has SameSite=None without Secure",
-                    "Current browsers reject SameSite=None cookies that are not Secure.",
-                    "Add Secure, or use SameSite=Lax.",
-                    "SameSite=None; Secure",
-                )
+        elif lowered == "none" and not cookie.secure:
+            problem(
+                level,
+                "SameSite=None without Secure",
+                "current browsers reject SameSite=None cookies that are not Secure.",
+                "Add Secure to SameSite=None cookies, or use SameSite=Lax.",
             )
-        elif samesite is not None and samesite.lower() == "none" and sensitive:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    Status.INFO,
-                    f"Cookie {name} sent on cross-site requests (SameSite=None)",
-                    "Sent with cross-site requests, so CSRF protection must not rely on "
-                    "SameSite.",
-                    "Use SameSite=Lax or Strict unless cross-site use is required.",
-                )
+        elif lowered == "none" and sensitive:
+            problem(
+                Status.INFO,
+                "SameSite=None",
+                "sent with cross-site requests, so CSRF protection must not rely on SameSite.",
+                "Use SameSite=Lax or Strict unless cross-site use is required.",
             )
         elif samesite is None and purpose in (cookielib.SESSION, cookielib.CSRF):
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    Status.INFO,
-                    f"Cookie {name} without SameSite",
-                    "Chrome treats it as Lax; Firefox and Safari do not apply Lax by "
-                    "default, so cross-site requests may carry it.",
-                    "Set SameSite=Lax or Strict explicitly.",
-                    "SameSite=Lax or SameSite=Strict",
-                )
+            problem(
+                Status.INFO,
+                "no SameSite",
+                "Chrome treats it as Lax; Firefox and Safari do not apply Lax by default, so "
+                "cross-site requests may carry it.",
+                "Set SameSite=Lax or Strict explicitly.",
             )
         else:
             checks += 1
 
         if purpose == cookielib.SESSION and cookie.persistent:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    Status.INFO,
-                    f"Session cookie {name} is persistent",
-                    f"It survives browser restarts ({lifetime(cookie)}).",
-                    "Use a session cookie (no Expires or Max-Age) unless 'remember me' is wanted.",
-                )
+            problem(
+                Status.INFO,
+                "persistent",
+                "it survives browser restarts.",
+                "Use a session cookie (no Expires or Max-Age) unless 'remember me' is wanted.",
+                f" ({lifetime(cookie)})",
             )
 
         domain = (cookie.domain or "").lstrip(".").lower()
         host = httpx.URL(cookie.source_url).host.lower()
         if domain and domain != host and sensitive:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    Status.INFO,
-                    f"Cookie {name} scoped to the parent domain",
-                    f"Domain={cookie.domain} sends it to every subdomain of {domain}, so any "
-                    "of them can read it.",
-                    "Remove the Domain attribute so the cookie is host-only.",
-                )
+            problem(
+                Status.INFO,
+                "scoped to the parent domain",
+                "it is sent to every subdomain of that domain, so any of them can read it.",
+                "Remove the Domain attribute so the cookie is host-only.",
+                f" ({cookie.domain})",
             )
 
-        lowered = name.lower()
-        problems = []
-        if lowered.startswith("__host-"):
+        name = cookie.name.lower()
+        broken = []
+        if name.startswith("__host-"):
             if not cookie.secure:
-                problems.append("no Secure")
+                broken.append("no Secure")
             if cookie.domain:
-                problems.append("Domain set")
+                broken.append("Domain set")
             if (cookie.path or "") != "/":
-                problems.append("Path is not /")
-        elif lowered.startswith("__secure-") and not cookie.secure:
-            problems.append("no Secure")
-        if problems:
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    level,
-                    f"Cookie {name} breaks its prefix rules",
-                    f"Browsers reject this cookie ({', '.join(problems)}).",
-                    "Set the attributes the prefix requires.",
-                )
+                broken.append("Path is not /")
+        elif name.startswith("__secure-") and not cookie.secure:
+            broken.append("no Secure")
+        if broken:
+            problem(
+                level,
+                "breaks its prefix rules",
+                "browsers reject a __Host- or __Secure- cookie without the attributes its name "
+                "promises.",
+                "Set the attributes the __Host- or __Secure- prefix requires.",
+                f" ({', '.join(broken)})",
             )
 
         if len(entry.variants) > 1:
             versions = " | ".join(_redacted(v) for v in entry.variants[:3])
-            out.append(
-                self._make(
-                    ctx,
-                    entry,
-                    Status.INFO,
-                    f"Cookie {name} set with different attributes",
-                    "The same cookie is set differently on different responses: " + versions,
-                    "Set the cookie with the same attributes everywhere.",
-                )
+            problem(
+                Status.INFO,
+                "set with different attributes",
+                "the same cookie is set differently on different responses, so the weakest one "
+                "may be the one in use.",
+                "Set the cookie with the same attributes everywhere.",
+                f" ({versions})",
             )
-
-        for _ in range(checks):
-            out.append(
-                self.finding(
-                    title=f"Cookie {name}",
-                    status=Status.OK,
-                    affected_url=cookie.source_url,
-                    why_it_matters="Check passed.",
-                )
-            )
-        return out
+        return out, checks
 
 
 def _redacted(cookie: cookielib.SetCookie) -> str:
